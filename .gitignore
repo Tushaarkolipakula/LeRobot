@@ -1,0 +1,15 @@
+__pycache__/
+*.pyc
+.venv/
+# per-arm data written by the panel
+manual_control/poses*.json
+manual_control/motions*.json
+*.prev.py
+*.prev.html
+outputs/
+# never commit keys or tokens
+*.pem
+id_*
+*_gpu
+*.key
+.env
