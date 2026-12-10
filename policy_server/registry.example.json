@@ -1,0 +1,12 @@
+{
+  "default": "box_tray_siddharth",
+  "models": {
+    "box_tray_siddharth": {
+      "path": "__SO101_HOME__/box_tray/model",
+      "fps": 30,
+      "tasks": ["put the box in the pink tray"],
+      "calibration": "offsets",
+      "note": "SiddharthMaramreddy/pi05_so101_box_tray (50 demos, recorded with his calibration of this arm)"
+    }
+  }
+}

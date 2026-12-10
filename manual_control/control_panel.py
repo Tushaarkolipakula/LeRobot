@@ -27,6 +27,7 @@ Usage (inside WSL):
 import argparse
 import json
 import logging
+import shutil
 import threading
 import time
 from collections import deque
@@ -198,7 +199,12 @@ class Controller:
         self.recording = None       # list of [t, {joint: pos}] while teaching
         self.rec_t0 = 0.0
         self.play = None            # playback state dict
+        self.autopilot = None       # set by main(); halted by every stop path below
         threading.Thread(target=self._loop, daemon=True).start()
+
+    def _halt_autopilot(self, reason):
+        if self.autopilot:
+            self.autopilot.halt(reason)
 
     # ---- helpers
     def event(self, msg, level="info"):
@@ -210,6 +216,7 @@ class Controller:
         return max(lo, min(hi, float(v)))
 
     def hold_all(self):
+        self._halt_autopilot("arm told to hold (STOP, key released, safety or page closed)")
         for j in JOINTS:
             self.target[j] = self.cmd[j]
             self.jog[j] = 0.0
@@ -239,6 +246,7 @@ class Controller:
 
     def disconnect(self):
         with self.lock:
+            self._halt_autopilot("disconnected")
             if self.connected:
                 self.hw.disconnect()
                 self.connected = False
@@ -259,6 +267,7 @@ class Controller:
             for j in joints:
                 self.torque[j] = on
             if not on:
+                self._halt_autopilot("torque turned off")
                 self.parking = False
                 self.play = None
             self.event(f"Torque {'ON' if on else 'OFF'}: {joint}", "info" if on else "warn")
@@ -271,6 +280,7 @@ class Controller:
                 self.jog[j] = max(-1.0, min(1.0, float(jog.get(j, 0.0))))
             self.jog_t = time.monotonic()
             if any(self.jog.values()):
+                self._halt_autopilot("manual control took over")
                 self.parking = False
                 if self.play:
                     self.play = None
@@ -325,6 +335,7 @@ class Controller:
             if "rest" not in self.poses:
                 raise RuntimeError("No 'rest' pose saved")
             self.frozen = None  # Park must always be possible
+            self._halt_autopilot("Park pressed")
             self.set_targets(self.poses["rest"])
             self.parking = True
             self.event("Parking: moving to 'rest', torque turns off when there")
@@ -607,8 +618,354 @@ class Camera:
             self.users -= 1
 
 
+# --------------------------------------------------------------------------- autopilot (AI policy)
+# Mean joint values at the first frame of the 50 box->tray demos, in the calibration they were
+# recorded with. "Measure offsets" compares them with our arm placed in the same start pose.
+DEMO_START = {"shoulder_pan": 0.2, "shoulder_lift": -34.6, "elbow_flex": -17.3,
+              "wrist_flex": 99.0, "wrist_roll": -89.2, "gripper": 5.2}
+POLICY_HZ = 30
+
+
+class Autopilot:
+    """Runs a remote policy (policy_server.py on the GPU, via SSH tunnel) through the panel's safety layer.
+
+    The policy only ever sets joint *targets*; the 50 Hz loop still applies the calibrated limits,
+    the speed cap, the follow-error and stall guards. Anything that makes the arm hold (STOP, keys,
+    Park, page closed, bus trouble) halts the autopilot.
+    Joint values are translated between our calibration and the demos' calibration with fixed
+    per-joint offsets: model_value = our_value + offset.
+    """
+
+    def __init__(self, ctl, cams, url, path):
+        self.ctl, self.cams, self.url, self.path = ctl, cams, url.rstrip("/"), path
+        cfg = json.loads(path.read_text()) if path.exists() else {}
+        self.task = cfg.get("task", "put the box in the pink tray")
+        self.offsets = {j: float(cfg.get("offsets", {}).get(j, 0.0)) for j in JOINTS}
+        self.measured = bool(cfg.get("measured", False))
+        self.exec_steps = int(cfg.get("exec_steps", 20))
+        self.max_seconds = float(cfg.get("max_seconds", 60))
+        self.max_jump = float(cfg.get("max_jump", 25))
+        self.running, self.mode = False, None
+        self.status = {}
+        self.fps, self.use_offsets, self.active_offsets = POLICY_HZ, True, dict(self.offsets)
+
+    def _save(self):
+        self.path.write_text(json.dumps({"task": self.task, "offsets": self.offsets, "measured": self.measured,
+                                         "exec_steps": self.exec_steps, "max_seconds": self.max_seconds,
+                                         "max_jump": self.max_jump}, indent=2))
+
+    def snapshot(self):
+        return {"running": self.running, "mode": self.mode, "task": self.task, "offsets": self.offsets,
+                "measured": self.measured, "exec_steps": self.exec_steps, "max_seconds": self.max_seconds,
+                "max_jump": self.max_jump, "status": self.status}
+
+    def _get(self, path, timeout=2):
+        import urllib.request
+        with urllib.request.urlopen(self.url + path, timeout=timeout) as r:
+            return json.loads(r.read())
+
+    def server_info(self):
+        try:
+            return {"ok": True, **self._get("/info")}
+        except Exception as e:  # noqa: BLE001
+            return {"ok": False, "error": f"policy server not reachable at {self.url} ({e.__class__.__name__}). "
+                                          "Is the SSH tunnel open?"}
+
+    def models(self):
+        try:
+            return {"ok": True, **self._get("/models")}
+        except Exception as e:  # noqa: BLE001
+            return {"ok": False, "error": str(e)}
+
+    def load_model(self, name):
+        import urllib.request
+        if self.running:
+            raise RuntimeError("Stop the autopilot first")
+        req = urllib.request.Request(self.url + "/load", json.dumps({"name": name}).encode(),
+                                     {"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=5) as r:
+            out = json.loads(r.read())
+        if "error" in out:
+            raise RuntimeError(out["error"])
+        self.ctl.event(f"Loading model '{name}' on the GPU server (about 1-2 min)…")
+
+    def configure(self, body):
+        if self.running:
+            raise RuntimeError("Stop the autopilot before changing settings")
+        if "task" in body:
+            self.task = str(body["task"]).strip()[:200] or self.task
+        if "offsets" in body:
+            off = {j: float(body["offsets"][j]) for j in JOINTS}
+            if any(abs(v) > 180 for v in off.values()):
+                raise RuntimeError("Offsets must be within ±180°")
+            self.offsets, self.measured = off, True
+        if "exec_steps" in body:
+            self.exec_steps = max(5, min(50, int(body["exec_steps"])))
+        if "max_seconds" in body:
+            self.max_seconds = max(5.0, min(300.0, float(body["max_seconds"])))
+        self._save()
+        self.ctl.event("Autopilot settings saved")
+
+    def measure(self):
+        with self.ctl.lock:
+            self.ctl._need_conn()
+            if self.running:
+                raise RuntimeError("Stop the autopilot first")
+            p = dict(self.ctl.present)
+        self.offsets = {j: round(DEMO_START[j] - p[j], 1) for j in JOINTS}
+        self.measured = True
+        self._save()
+        self.ctl.event("Autopilot offsets measured: " + ", ".join(f"{j} {v:+.1f}" for j, v in self.offsets.items()))
+        odd = [j for j in JOINTS if j not in ("wrist_roll", "gripper") and abs(self.offsets[j]) > 20]
+        if odd:
+            self.ctl.event(f"Check the start pose: large offset on {', '.join(odd)} (expected under 20°)", "warn")
+
+    def start(self, mode):
+        if mode not in ("dry", "live"):
+            raise RuntimeError("mode must be dry or live")
+        cam = self.cams.get("wrist") or next(iter(self.cams.values()), None)
+        if cam is None:
+            raise RuntimeError("The autopilot needs the wrist camera")
+        info = self.server_info()
+        if not info["ok"]:
+            raise RuntimeError(info["error"])
+        if not info.get("loaded"):
+            raise RuntimeError(info.get("error") or f"Policy server is still loading '{info.get('loading')}'")
+        self.fps = float(info.get("fps", POLICY_HZ))
+        self.use_offsets = info.get("calibration", "ours") == "offsets"
+        self.active_offsets = dict(self.offsets) if self.use_offsets else {j: 0.0 for j in JOINTS}
+        with self.ctl.lock:
+            self.ctl._need_conn()
+            if self.running:
+                raise RuntimeError("Autopilot already running")
+            if self.ctl.frozen:
+                raise RuntimeError(f"Motion frozen: {self.ctl.frozen}")
+            if mode == "live":
+                if self.use_offsets and not self.measured:
+                    raise RuntimeError("Measure or enter the calibration offsets first")
+                self.ctl.parking, self.ctl.play = False, None
+                if not all(self.ctl.torque.values()):
+                    self.ctl.set_torque("all", True)  # holds where it is: no jump
+            self.running, self.mode = True, mode
+            self.status = {"phase": "starting", "chunks": 0, "elapsed": 0.0}
+        self.ctl.event("Autopilot DRY RUN started (no motion)" if mode == "dry" else
+                       f"AUTOPILOT STARTED: '{self.task}' (limit {self.max_seconds:.0f} s, STOP/Space to end)",
+                       "info" if mode == "dry" else "warn")
+        threading.Thread(target=self._run, args=(cam,), daemon=True).start()
+
+    def halt(self, reason):
+        if self.running:
+            self.running = False
+            self.ctl.event(f"Autopilot stopped: {reason}", "warn")
+
+    def _infer(self, jpeg, state):
+        import base64, urllib.request
+        body = json.dumps({"state": state, "image_jpeg_b64": base64.b64encode(jpeg).decode(), "task": self.task}).encode()
+        req = urllib.request.Request(self.url + "/act", body, {"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=10) as r:
+            out = json.loads(r.read())
+        if "error" in out:
+            raise RuntimeError(out["error"])
+        return out
+
+    def _run(self, cam):
+        ctl = self.ctl
+        cam.open()
+        t0 = time.monotonic()
+        try:
+            while self.running:
+                elapsed = time.monotonic() - t0
+                if elapsed > self.max_seconds:
+                    self._stop_and_hold(f"time limit of {self.max_seconds:.0f} s reached")
+                    break
+                wait = time.monotonic()
+                while cam.frame is None and self.running and time.monotonic() - wait < 5:
+                    time.sleep(0.05)
+                if cam.frame is None:
+                    raise RuntimeError("no camera image")
+                with ctl.lock:
+                    present = dict(ctl.present)
+                    frame = cam.frame
+                off = self.active_offsets
+                out = self._infer(frame, [present[j] + off[j] for j in JOINTS])
+                acts = [{j: a[i] - off[j] for i, j in enumerate(JOINTS)} for a in out["actions"]]
+                k_ahead = min(len(acts), self.exec_steps) - 1
+                first = {j: round(acts[0][j] - present[j], 1) for j in JOINTS}
+                jump = max(abs(first[j]) for j in JOINTS if j != "gripper")
+                self.status = {"phase": "dry run: watching only" if self.mode == "dry" else "moving",
+                               "chunks": self.status.get("chunks", 0) + 1, "elapsed": round(elapsed, 1),
+                               "infer_ms": out.get("infer_ms"), "present": {j: round(present[j], 1) for j in JOINTS},
+                               "next": {j: round(acts[0][j], 1) for j in JOINTS},
+                               "ahead": {j: round(acts[k_ahead][j], 1) for j in JOINTS},
+                               "ahead_s": round((k_ahead + 1) / self.fps, 2), "jump": round(jump, 1),
+                               "model": out.get("model"), "offsets_used": self.use_offsets,
+                               "jump_ok": jump <= self.max_jump}
+                if jump > self.max_jump:
+                    if self.mode == "live":
+                        self._stop_and_hold(f"model wanted an instant jump of {jump:.0f}° (limit {self.max_jump:.0f}°). "
+                                            "The offsets are probably wrong.")
+                        break
+                if self.mode == "dry":
+                    time.sleep(0.3)
+                    continue
+                tick = time.monotonic()
+                for k in range(k_ahead + 1):
+                    with ctl.lock:
+                        if not self.running:
+                            break
+                        ctl.set_targets(acts[k])  # clamped to limits; speed-capped by the 50 Hz loop
+                    tick += 1 / self.fps
+                    time.sleep(max(0.0, tick - time.monotonic()))
+        except Exception as e:  # noqa: BLE001
+            self._stop_and_hold(f"error: {e}")
+        finally:
+            cam.close()
+            self.running = False
+            self.status["phase"] = "stopped"
+
+    def _stop_and_hold(self, reason):
+        self.halt(reason)
+        with self.ctl.lock:
+            if self.ctl.connected:
+                self.ctl.hold_all()
+
+
+# --------------------------------------------------------------------------- demo recording (training data)
+DEMO_HZ = 30
+DEMO_MAX_S = 180
+
+
+class DemoRecorder:
+    """Records demonstrations for training: wrist image + joint state + action at 30 Hz.
+
+    One folder per episode: recordings/<dataset>/episode_000012/{episode.json, 000000.jpg, ...}
+    action = the command sent to the motors when they hold (keys / gamepad / sliders),
+             or empty when the arm is limp and moved by hand (the converter then uses the
+             position a few frames later, like a leader arm would have commanded).
+    Everything is in OUR calibration, so models trained on it need no offsets.
+    """
+
+    def __init__(self, ctl, cams, root, robot_id):
+        self.ctl, self.cams, self.root, self.robot_id = ctl, cams, Path(root), robot_id
+        self.ep = None  # dict while recording
+
+    def _datasets(self):
+        out = {}
+        if self.root.exists():
+            for d in sorted(p for p in self.root.iterdir() if p.is_dir()):
+                eps = sorted(d.glob("episode_*/episode.json"))
+                tasks, secs = {}, 0.0
+                for e in eps:
+                    try:
+                        m = json.loads(e.read_text())
+                    except Exception:  # noqa: BLE001
+                        continue
+                    tasks[m["task"]] = tasks.get(m["task"], 0) + 1
+                    secs += m["n_frames"] / m["fps"]
+                out[d.name] = {"episodes": len(eps), "tasks": tasks, "minutes": round(secs / 60, 1)}
+        return out
+
+    def snapshot(self):
+        e = self.ep
+        return {"recording": None if e is None else {
+                    "dataset": e["dataset"], "task": e["task"], "episode": e["index"],
+                    "seconds": round(time.monotonic() - e["t0"], 1), "frames": len(e["frames"]),
+                    "images": e["n_img"]},
+                "datasets": self._datasets()}
+
+    def start(self, dataset, task):
+        import re
+        dataset, task = dataset.strip(), " ".join(task.strip().split())
+        if not re.fullmatch(r"[a-z0-9_]{1,40}", dataset):
+            raise RuntimeError("Dataset name: lowercase letters, digits and _ only (e.g. box_tray)")
+        if len(task) < 4:
+            raise RuntimeError("Type the task sentence, e.g. 'put the box in the pink tray'")
+        cam = self.cams.get("wrist") or next(iter(self.cams.values()), None)
+        if cam is None:
+            raise RuntimeError("Recording needs the wrist camera")
+        with self.ctl.lock:
+            self.ctl._need_conn()
+            if self.ep is not None:
+                raise RuntimeError("Already recording")
+            if self.ctl.autopilot and self.ctl.autopilot.running:
+                raise RuntimeError("Stop the autopilot first")
+            d = self.root / dataset
+            d.mkdir(parents=True, exist_ok=True)
+            for old in d.glob("episode_*.partial"):
+                shutil.rmtree(old, ignore_errors=True)
+            index = 1 + max([int(p.name.split("_")[1]) for p in d.glob("episode_*") if p.name.split("_")[1].isdigit()],
+                            default=-1)
+            tmp = d / f"episode_{index:06d}.partial"
+            tmp.mkdir()
+            self.ep = {"dataset": dataset, "task": task, "index": index, "dir": tmp, "frames": [], "n_img": 0,
+                       "t0": time.monotonic(), "stop": threading.Event(), "cam": cam}
+        cam.open()
+        threading.Thread(target=self._run, daemon=True).start()
+        self.ctl.event(f"REC demo {dataset} #{index}: '{task}'", "warn")
+
+    def _run(self):
+        e, ctl = self.ep, self.ctl
+        last_img, img_name, tick = None, None, time.monotonic()
+        while not e["stop"].is_set():
+            if time.monotonic() - e["t0"] > DEMO_MAX_S:
+                ctl.event(f"Demo reached {DEMO_MAX_S} s: stopped recording (press Save or Discard)", "warn")
+                break
+            frame = e["cam"].frame
+            if frame is not None:
+                if frame is not last_img:
+                    img_name = f"{e['n_img']:06d}.jpg"
+                    (e["dir"] / img_name).write_bytes(frame)
+                    e["n_img"] += 1
+                    last_img = frame
+                with ctl.lock:
+                    on = all(ctl.torque.values())
+                    e["frames"].append({"t": round(time.monotonic() - e["t0"], 4), "img": img_name,
+                                        "state": [round(ctl.present[j], 3) for j in JOINTS],
+                                        "action": [round(ctl.cmd[j], 3) for j in JOINTS] if on else None})
+            tick += 1 / DEMO_HZ
+            time.sleep(max(0.0, tick - time.monotonic()))
+        e["stopped"] = True
+
+    def _finish(self):
+        e = self.ep
+        if e is None:
+            raise RuntimeError("Not recording")
+        e["stop"].set()
+        for _ in range(50):
+            if e.get("stopped"):
+                break
+            time.sleep(0.02)
+        e["cam"].close()
+        self.ep = None
+        return e
+
+    def save(self):
+        e = self._finish()
+        if e["n_img"] == 0:
+            shutil.rmtree(e["dir"], ignore_errors=True)
+            raise RuntimeError("No camera images were recorded: check the camera (is another program using it?)")
+        if len(e["frames"]) < DEMO_HZ:
+            shutil.rmtree(e["dir"], ignore_errors=True)
+            raise RuntimeError("Demo shorter than 1 s: discarded")
+        cal = Path.home() / f".cache/huggingface/lerobot/calibration/robots/so_follower/{self.robot_id}.json"
+        meta = {"task": e["task"], "dataset": e["dataset"], "fps": DEMO_HZ, "robot_type": "so_follower",
+                "calibration_id": self.robot_id, "calibration": json.loads(cal.read_text()) if cal.exists() else None,
+                "joints": JOINTS, "n_frames": len(e["frames"]), "n_images": e["n_img"],
+                "recorded_at": time.strftime("%Y-%m-%d %H:%M:%S"), "frames": e["frames"]}
+        (e["dir"] / "episode.json").write_text(json.dumps(meta))
+        final = e["dir"].with_name(e["dir"].name.replace(".partial", ""))
+        e["dir"].rename(final)
+        self.ctl.event(f"Saved demo {e['dataset']} #{e['index']} ({len(e['frames']) / DEMO_HZ:.1f} s, "
+                       f"{e['n_img']} camera images)")
+
+    def discard(self):
+        e = self._finish()
+        shutil.rmtree(e["dir"], ignore_errors=True)
+        self.ctl.event(f"Discarded demo {e['dataset']} #{e['index']}", "warn")
+
+
 # --------------------------------------------------------------------------- web server
-def make_handler(ctl, cams):
+def make_handler(ctl, cams, ap, rec):
     page = (HERE / "index.html").read_bytes()
 
     class H(BaseHTTPRequestHandler):
@@ -633,7 +990,23 @@ def make_handler(ctl, cams):
                 ctl.touch()
                 s = ctl.state()
                 s["cams"] = {n: c.status for n, c in cams.items()}
+                s["autopilot"] = ap.snapshot()
+                s["demo"] = rec.snapshot()
                 self._json(s)
+            elif self.path == "/api/ap/info":
+                self._json(ap.server_info())
+            elif self.path == "/api/ap/models":
+                self._json(ap.models())
+            elif self.path == "/ap/reference.jpg":
+                f = HERE / "autopilot_reference.jpg"
+                if not f.exists():
+                    return self.send_error(404)
+                b = f.read_bytes()
+                self.send_response(200)
+                self.send_header("Content-Type", "image/jpeg")
+                self.send_header("Content-Length", str(len(b)))
+                self.end_headers()
+                self.wfile.write(b)
             elif self.path == "/api/cameras":
                 self._json(list(cams))
             elif self.path.startswith("/camera/"):
@@ -684,6 +1057,14 @@ def make_handler(ctl, cams):
                 "/api/motion/play": lambda: ctl.play_motion(body["name"], body.get("loop", False),
                                                             body.get("rate", 1.0)),
                 "/api/motion/delete": lambda: ctl.delete_motion(body["name"]),
+                "/api/ap/config": lambda: ap.configure(body),
+                "/api/ap/measure": lambda: ap.measure(),
+                "/api/ap/start": lambda: ap.start(body.get("mode", "dry")),
+                "/api/ap/stop": lambda: ap.halt("stopped from the page"),
+                "/api/ap/load": lambda: ap.load_model(body["name"]),
+                "/api/demo/start": lambda: rec.start(body.get("dataset", ""), body.get("task", "")),
+                "/api/demo/save": lambda: rec.save(),
+                "/api/demo/discard": lambda: rec.discard(),
             }
             fn = routes.get(self.path)
             if fn is None:
@@ -702,14 +1083,16 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--port", default="/dev/ttyACM0", help="serial port of the follower arm")
     ap.add_argument("--id", default="tushaar_so101_follower", help="calibration id (default: the lab arm, see calibration/)")
+    ap.add_argument("--host", default="127.0.0.1",
+                    help="address to serve on. Default: this computer only. Anything else lets other "
+                         "devices on your network drive the arm: only do that on a network you trust.")
     ap.add_argument("--sim", action="store_true", help="simulate the arm (no hardware)")
     ap.add_argument("--camera", action="append", default=None, metavar="NAME=INDEX",
                     help="e.g. --camera wrist=0 (repeatable). Default: wrist=0 if /dev/video0 exists")
     ap.add_argument("--no-camera", action="store_true", help="don't show any camera")
     ap.add_argument("--http-port", type=int, default=8765)
-    ap.add_argument("--host", default="127.0.0.1",
-                    help="address to serve on. Default: this computer only. Anything else lets other "
-                         "devices on your network drive the arm: only do that on a network you trust.")
+    ap.add_argument("--policy-url", default="http://127.0.0.1:8770",
+                    help="AI policy server for the Autopilot (reached through an SSH tunnel)")
     a = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s", datefmt="%H:%M:%S")
 
@@ -721,7 +1104,10 @@ def main():
     for spec in a.camera:
         name, idx = spec.split("=")
         cams[name] = Camera(int(idx) if idx.isdigit() else idx)
-    srv = ThreadingHTTPServer((a.host, a.http_port), make_handler(ctl, cams))
+    pilot = Autopilot(ctl, cams, a.policy_url, HERE / ("autopilot_sim.json" if a.sim else "autopilot.json"))
+    ctl.autopilot = pilot
+    recorder = DemoRecorder(ctl, cams, HERE.parent / ("recordings_sim" if a.sim else "recordings"), a.id)
+    srv = ThreadingHTTPServer((a.host, a.http_port), make_handler(ctl, cams, pilot, recorder))
     srv.daemon_threads = True
     print(f"\n  SO-101 control panel {'(SIMULATION) ' if a.sim else ''}-> open http://localhost:{a.http_port}\n"
           f"  Ctrl+C quits (the arm keeps holding its pose; use Park in the page to lay it down)\n")

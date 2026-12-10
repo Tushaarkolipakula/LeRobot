@@ -119,9 +119,48 @@
   </section>
 
   <aside>
+    <div class="card" id="apCard">
+      <h2>Autopilot <span class="muted" style="text-transform:none;letter-spacing:0">AI policy does the task</span></h2>
+      <div id="apServer" class="muted">checking policy server…</div>
+      <div class="row"><span class="muted" style="width:44px">Model</span><select id="apModel" style="flex:1;background:#0a0c10;color:var(--txt);border:1px solid var(--line);border-radius:6px;padding:4px"></select><button id="apLoad" class="small">Load</button></div>
+      <div class="row"><span class="muted" style="width:44px">Task</span><input id="apTask" type="text" list="apTasks" style="flex:1"><datalist id="apTasks"></datalist></div>
+      <details id="apSetup" style="margin:6px 0">
+        <summary class="muted" style="cursor:pointer">1 · Calibration offsets <span id="apMeasured"></span> <span id="apOffNeed"></span></summary>
+        <p class="muted" style="margin:6px 0">The model was trained with another calibration of this arm. Put the arm (limp, by hand)
+          in the demo start pose: camera looking straight down, tray on the left, box in the middle, gripper closed, like this:</p>
+        <img src="/ap/reference.jpg" alt="" style="width:100%;border-radius:6px;border:1px solid var(--line)">
+        <div class="row"><button id="apMeasure" style="flex:1">Measure offsets from current pose</button></div>
+        <div id="apOffsets" style="display:grid;grid-template-columns:repeat(3,1fr);gap:4px"></div>
+        <div class="row"><button id="apSaveOff" class="small">Save edited offsets</button>
+          <span class="muted" style="margin-left:auto">steps/chunk</span><input id="apSteps" type="number" min="5" max="50" style="width:52px">
+          <span class="muted">limit s</span><input id="apSecs" type="number" min="5" max="300" style="width:56px"></div>
+      </details>
+      <div class="row">
+        <button id="apDry" style="flex:1" title="The model looks and plans, the arm does not move">2 · Dry run (no motion)</button>
+        <button id="apLive" class="danger" style="flex:1" title="The arm moves by itself. STOP / Space ends it.">3 · ▶ Start autopilot</button>
+      </div>
+      <button id="apStop" style="width:100%;display:none">■ Stop autopilot</button>
+      <div id="apStat" class="muted" style="margin-top:6px"></div>
+    </div>
+
     <div class="card" id="camCard" style="display:none">
       <h2>Camera <span id="camSel"></span></h2>
       <div id="cams"></div>
+    </div>
+
+    <div class="card" id="demoCard">
+      <h2>Record demos <span class="muted" style="text-transform:none;letter-spacing:0">training data for new tasks</span></h2>
+      <div class="row"><span class="muted" style="width:56px">Dataset</span><input id="dmSet" type="text" placeholder="e.g. box_tray" style="flex:1"></div>
+      <div class="row"><span class="muted" style="width:56px">Task</span><input id="dmTask" type="text" list="dmTasks" placeholder="e.g. put the box in the pink tray" style="flex:1"><datalist id="dmTasks"></datalist></div>
+      <div class="row">
+        <button id="dmStart" style="flex:1">● Start episode</button>
+        <button id="dmSave" style="flex:1;display:none">✓ Save episode</button>
+        <button id="dmDiscard" class="danger" style="flex:1;display:none">✕ Discard</button>
+      </div>
+      <div id="dmStat" class="muted"></div>
+      <div class="list" id="dmSets"></div>
+      <p class="muted" style="margin:6px 0 0;font-size:12px">Each episode: set up the scene, Start, do the task once (by hand with the arm limp,
+        or with keys/gamepad while Holding), Save. Keep your hand behind the wrist, out of the camera. Aim for 50+ episodes per task, varying where things are.</p>
     </div>
 
     <div class="card">
@@ -343,6 +382,101 @@ function buildCams(names) {
   }
 }
 
+
+// ---------- autopilot
+const AJ = ["shoulder_pan","shoulder_lift","elbow_flex","wrist_flex","wrist_roll","gripper"];
+const ASHORT = {shoulder_pan:"pan",shoulder_lift:"lift",elbow_flex:"elbow",wrist_flex:"w.flex",wrist_roll:"w.roll",gripper:"grip"};
+let apBuilt = false;
+function apBuild(ap) {
+  if (apBuilt) return; apBuilt = true;
+  $("apTask").value = ap.task; $("apSteps").value = ap.exec_steps; $("apSecs").value = ap.max_seconds;
+  $("apOffsets").innerHTML = AJ.map(j => `<label class="muted" style="font-size:11px">${ASHORT[j]}<input id="apo_${j}" type="number" step="0.1" style="width:100%"></label>`).join("");
+  if (!ap.measured) $("apSetup").open = true;
+}
+function apFill(ap) { for (const j of AJ) if (document.activeElement !== $("apo_"+j)) $("apo_"+j).value = ap.offsets[j]; }
+$("apTask").onchange = () => post("/api/ap/config", {task: $("apTask").value});
+$("apSteps").onchange = $("apSecs").onchange = () => post("/api/ap/config", {exec_steps: +$("apSteps").value, max_seconds: +$("apSecs").value});
+$("apMeasure").onclick = () => post("/api/ap/measure");
+$("apSaveOff").onclick = () => { const o = {}; for (const j of AJ) o[j] = +$("apo_"+j).value; post("/api/ap/config", {offsets: o}); };
+$("apDry").onclick = () => post("/api/ap/start", {mode: "dry"});
+$("apLive").onclick = () => {
+  if (confirm(`The arm will move BY ITSELF to do: "${$("apTask").value}". Clear the area, keep a hand near the arm, press STOP or Space to end it. Start?`))
+    post("/api/ap/start", {mode: "live"});
+};
+$("apStop").onclick = () => post("/api/ap/stop");
+async function apInfo() {
+  try { const r = await (await fetch("/api/ap/info")).json();
+    apInfoCache = r;
+    $("apServer").innerHTML = !r.ok ? `<span class="error">● ${esc(r.error)}</span>`
+      : r.loading ? `<span class="warn">● loading model ${esc(r.loading)}…</span>`
+      : `<span style="color:var(--ok)">● ready</span> · model <b>${esc(r.loaded)}</b> · ${r.fps} fps · ${r.calibration==="offsets"?"needs calibration offsets":"our calibration"}`;
+    if (r.ok && r.tasks) {
+      $("apTasks").innerHTML = r.tasks.map(t => `<option value="${esc(t)}">`).join("");
+      if (r.loaded && document.activeElement !== $("apModel")) $("apModel").value = r.loaded;
+    }
+    $("apOffNeed").innerHTML = r.ok && r.calibration === "ours" ? '<span class="muted">(not used by this model)</span>' : "";
+  } catch {}
+  setTimeout(apInfo, 4000);
+}
+apInfo();
+function apRender() {
+  const ap = S.autopilot; if (!ap) return; apBuild(ap); apFill(ap);
+  $("apMeasured").innerHTML = ap.measured ? '<span style="color:var(--ok)">✓ set</span>' : '<span class="warn">not set yet</span>';
+  $("apDry").disabled = $("apLive").disabled = !S.connected || ap.running;
+  $("apMeasure").disabled = !S.connected || ap.running;
+  $("apStop").style.display = ap.running ? "block" : "none";
+  const st = ap.status || {};
+  if (!st.present) { $("apStat").innerHTML = ap.running ? "starting…" : ""; return; }
+  const rows = AJ.map(j => { const d = st.ahead[j] - st.present[j];
+    return `<tr><td>${ASHORT[j]}</td><td>${st.present[j].toFixed(1)}</td><td>${st.next[j].toFixed(1)}</td><td class="${Math.abs(d)>20&&j!=="gripper"?"warn":""}">${st.ahead[j].toFixed(1)} (${d>=0?"+":""}${d.toFixed(1)})</td></tr>`; }).join("");
+  $("apStat").innerHTML = `<div>${ap.running ? "<b>"+esc(st.phase)+"</b>" : "last run"} · ${st.elapsed}s / ${ap.max_seconds}s · chunk ${st.chunks} · ${st.infer_ms} ms</div>
+    <div class="${st.jump_ok?"":"error"}">first step jump: ${st.jump}° ${st.jump_ok?"(ok)":"(too big: offsets wrong?)"}</div>
+    <table style="width:100%;font-size:12px;margin-top:4px"><tr class="muted"><td></td><td>now</td><td>next</td><td>in ${st.ahead_s}s</td></tr>${rows}</table>`;
+}
+
+// ---------- model picker + demos
+let modelsKey = "";
+async function apModels() {
+  try {
+    const r = await (await fetch("/api/ap/models")).json();
+    if (r.ok) {
+      const key = JSON.stringify(r.models);
+      if (key !== modelsKey) {
+        modelsKey = key; const sel = $("apModel"); const cur = sel.value; sel.innerHTML = "";
+        for (const [n, m] of Object.entries(r.models)) sel.insertAdjacentHTML("beforeend", `<option value="${esc(n)}">${esc(n)} (${m.tasks.length} task${m.tasks.length===1?"":"s"})</option>`);
+        if (cur) sel.value = cur;
+      }
+    }
+  } catch {}
+  setTimeout(apModels, 10000);
+}
+apModels();
+$("apLoad").onclick = () => { const n = $("apModel").value; if (n && confirm(`Load model "${n}" on the GPU server? Takes about 1-2 minutes.`)) post("/api/ap/load", {name: n}); };
+let apInfoCache = {};
+$("dmStart").onclick = () => post("/api/demo/start", {dataset: $("dmSet").value.trim(), task: $("dmTask").value});
+$("dmSave").onclick = () => post("/api/demo/save");
+$("dmDiscard").onclick = () => post("/api/demo/discard");
+let dmKey = "";
+function dmRender() {
+  const d = S.demo; if (!d) return;
+  const rec = d.recording;
+  $("dmStart").style.display = rec ? "none" : "block";
+  $("dmSave").style.display = $("dmDiscard").style.display = rec ? "block" : "none";
+  $("dmStart").disabled = !S.connected || (S.autopilot && S.autopilot.running);
+  $("dmStat").innerHTML = rec ? `<span class="error">● REC</span> ${esc(rec.dataset)} #${rec.episode} · ${rec.seconds}s · ${rec.frames} frames · ${rec.images} images · "${esc(rec.task)}"` : "";
+  const key = JSON.stringify(d.datasets);
+  if (key !== dmKey) {
+    dmKey = key; const box = $("dmSets"); box.innerHTML = ""; const tasks = new Set();
+    for (const [n, m] of Object.entries(d.datasets)) {
+      Object.keys(m.tasks).forEach(t => tasks.add(t));
+      box.insertAdjacentHTML("beforeend", `<div class="row"><span class="name">${esc(n)} <span class="muted">${m.episodes} ep · ${m.minutes} min</span></span></div>` +
+        Object.entries(m.tasks).map(([t, c]) => `<div class="muted" style="font-size:12px;margin-left:10px">${c}× "${esc(t)}"</div>`).join(""));
+      if (!$("dmSet").value) $("dmSet").value = n;
+    }
+    if (!Object.keys(d.datasets).length) box.innerHTML = "<span class='muted'>no demos recorded yet</span>";
+    $("dmTasks").innerHTML = [...tasks].map(t => `<option value="${esc(t)}">`).join("");
+  }
+}
 // ---------- state polling (also the dead-man heartbeat)
 const fmt = (j,v) => v==null ? "–" : v.toFixed(1)+(j==="gripper"?"%":"°");
 const pct = (j,v) => { const [lo,hi]=S.limits[j]||[-180,180]; return Math.max(0,Math.min(100,(v-lo)/(hi-lo)*100)); };
@@ -351,6 +485,8 @@ function banner() {
   const anyOn = J.some(j=>S.torque[j]), allOn = J.every(j=>S.torque[j]);
   if (!S.connected) { t="Not connected"; s="Click Connect. The arm will not move."; }
   else if (S.frozen) { cls="frozen"; t="Paused: USB link problem"; s=S.frozen+". Resumes by itself when the link is OK."; act=`<button onclick="post('/api/clear_freeze')">Resume now</button>`; }
+  else if (S.demo && S.demo.recording) { cls="rec"; t=`Recording demo #${S.demo.recording.episode}… ${S.demo.recording.seconds.toFixed(1)} s`; s="Do the task once, then Save episode (or Discard)."; }
+  else if (S.autopilot && S.autopilot.running) { cls = S.autopilot.mode==="live" ? "busy" : "hold"; t = S.autopilot.mode==="live" ? "AUTOPILOT: the arm moves by itself" : "Autopilot dry run (arm does not move)"; s = S.autopilot.mode==="live" ? "STOP / Space / any key ends it." : "The model watches and plans. Compare 'now' with 'next' in the Autopilot card."; }
   else if (S.recording!=null) { cls="rec"; t=`Recording… ${S.recording.toFixed(1)} s`; s="Move the arm. Press Stop & save when done."; }
   else if (S.play) { cls="busy"; t=`Replaying "${esc(S.play.name)}"`; s=S.play.phase==="approach"?"Driving slowly to the start pose…":"Following the recording. Any key or STOP takes over."; }
   else if (S.parking) { cls="busy"; t="Parking…"; s="Moving to 'rest', then the motors turn off."; }
@@ -438,6 +574,7 @@ async function poll() {
     el.innerHTML = c.ok ? `<span style="color:var(--ok)">● live</span> ${c.res} ${c.format} · ${c.fps} fps · click to enlarge`
                         : `<span class="error">● ${esc(c.error||"no signal")}</span>`;
   }
+  apRender(); dmRender();
   $("log").innerHTML = S.events.map(e=>`<div class="${e.level}">${e.t} ${esc(e.msg)}</div>`).join("");
   setTimeout(poll, 100);
 }

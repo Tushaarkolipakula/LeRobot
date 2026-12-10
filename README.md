@@ -35,7 +35,7 @@ It starts from nothing: a Windows laptop and an assembled arm. Follow the steps 
 9. [Run the control panel](#9-run-the-control-panel)
 10. [Using the panel](#10-using-the-panel)
 11. [Safety built in](#11-safety-built-in)
-12. [Next: a policy on a GPU server](#12-next-a-policy-on-a-gpu-server)
+12. [Autopilot: type a task, the arm does it](#12-autopilot-type-a-task-the-arm-does-it)
 13. [Repository layout](#13-repository-layout)
 
 Problems? See **[docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md)**.
@@ -315,11 +315,16 @@ Only one program can use the arm's port at a time. Close the panel before runnin
 
 ---
 
-## 12. Next: a policy on a GPU server
+## 12. Autopilot: type a task, the arm does it
 
-To let a model such as **pi0.5** control the arm from a remote GPU, see
-**[docs/GPU_SERVER.md](docs/GPU_SERVER.md)**. It covers the SSH key, the server environment, the
-pi0.5 weights, the port tunnel, the robot client, and pitfalls such as camera names and GPU memory.
+The panel's **Autopilot** card runs a **pi0.5** policy on the GPU server. You type a sentence such as
+`put the box in the pink tray` and press Start, and the arm does the task from what the wrist camera sees.
+**Record demos** and `train_on_server.sh` teach it your own tasks:
+record 30–50 demos per task in the panel, run one command, then pick the new model in the card.
+
+Full guide: **[docs/AUTOPILOT.md](docs/AUTOPILOT.md)**. It covers running the box → tray model, measuring
+calibration offsets with the camera, recording, training, and troubleshooting.
+Low-level remote-GPU notes (SSH key, tunnel, GPU memory): [docs/GPU_SERVER.md](docs/GPU_SERVER.md).
 
 ---
 
@@ -328,8 +333,20 @@ pi0.5 weights, the port tunnel, the robot client, and pitfalls such as camera na
 ```
 README.md                      this guide
 manual_control/
-  control_panel.py             the panel: web server + 50 Hz safe control loop (LeRobot 0.4.4)
+  control_panel.py             the panel: web server + 50 Hz safe control loop + Autopilot + demo recorder
   index.html                   the dashboard page
+  autopilot.json               Autopilot settings + the lab arm's calibration offsets for the box->tray model
+  autopilot_reference.jpg      start view of the box->tray demos
+  measure_offsets.sh           measure those offsets with the camera (arm never moves)
+  capture_samples.py           used by measure_offsets.sh
+  train_on_server.sh           upload your demos and train a new model on the GPU server
+policy_server/                 runs on the GPU server (LeRobot 0.7.0)
+  policy_server.py             HTTP policy server the Autopilot talks to (port 8770)
+  so101_train.py               recordings -> LeRobot dataset -> pi0.5 LoRA fine-tune -> registry
+  capped_train.py              lerobot-train with a GPU memory cap
+  pose_regressor.py            camera pose reader for measure_offsets.sh
+  setup_server.sh              one-time setup of a new server
+  registry.example.json        template for the list of loadable models
 scripts/
   setup_wsl.sh                 step 4 in one go (uv, venv, LeRobot, port permissions)
   install_calibration.sh       step 7A: install the lab arm's shared calibration
@@ -337,6 +354,7 @@ scripts/
   list_camera_formats.py       which formats each camera supports (MJPG / YUYV)
   run_robot_client.py          LeRobot async robot client wrapper (for a policy server)
 docs/
+  AUTOPILOT.md                 Autopilot, recording and training guide
   GPU_SERVER.md                remote GPU + pi0.5 setup
   TROUBLESHOOTING.md           fixes for every problem we hit
 calibration/

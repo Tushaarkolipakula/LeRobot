@@ -1,0 +1,15 @@
+{
+  "task": "put the box in the pink tray",
+  "offsets": {
+    "shoulder_pan": 13.2,
+    "shoulder_lift": -7.0,
+    "elbow_flex": -14.2,
+    "wrist_flex": 9.8,
+    "wrist_roll": -98.1,
+    "gripper": 1.0
+  },
+  "measured": true,
+  "exec_steps": 20,
+  "max_seconds": 60.0,
+  "max_jump": 25.0
+}
