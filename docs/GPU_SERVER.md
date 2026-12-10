@@ -128,7 +128,7 @@ Ctrl+C stops the client and the arm goes limp, so be ready to catch it.
 cd ~/so101-guide
 ~/so101_control/.venv/bin/python scripts/run_robot_client.py \
   --server_address=127.0.0.1:8082 \
-  --robot.type=so101_follower --robot.port=/dev/ttyACM0 --robot.id=my_follower \
+  --robot.type=so101_follower --robot.port=/dev/ttyACM0 --robot.id=tushaar_so101_follower \
   --robot.cameras="{ left_wrist_0_rgb: {type: opencv, index_or_path: 0, width: 640, height: 480, fps: 30, fourcc: MJPG} }" \
   --robot.max_relative_target=10 \
   --task="Pick up the red cube" \

@@ -29,6 +29,13 @@ The panel writes your saved calibration file to the motors (what LeRobot does wh
 only if the arm is limp. If the arm is holding (torque on) and the calibration differs, it refuses.
 Support the arm, power-cycle it, then connect again.
 
+**Someone recalibrated the lab arm from their own laptop**
+The motors now hold their numbers, not the shared ones. With the arm limp, connecting the panel (with the shared
+file installed) writes the shared values back. Nothing moves. To stop this from recurring, everyone should
+install the same file (`bash scripts/install_calibration.sh`) and nobody should run `lerobot-calibrate` on the lab arm.
+If the arm genuinely needed a new calibration, commit the new file to `calibration/` and have everyone re-run
+`bash scripts/install_calibration.sh --force`.
+
 **`No calibration file found for id ...`**
 The `--id` must be exactly the one used with `lerobot-calibrate`. List yours:
 `ls ~/.cache/huggingface/lerobot/calibration/robots/so_follower/`

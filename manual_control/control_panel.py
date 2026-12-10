@@ -21,7 +21,7 @@ Safety layers (all enforced here on the server, not just in the browser):
   * Ctrl+C keeps the arm HOLDING its pose (no drop). Use "Park" to lay it down limp.
 
 Usage (inside WSL):
-  ~/so101_control/.venv/bin/python control_panel.py --port /dev/ttyACM0 --id my_follower
+  ~/so101_control/.venv/bin/python control_panel.py --port /dev/ttyACM0 --id tushaar_so101_follower
   ~/so101_control/.venv/bin/python control_panel.py --sim        # no hardware, for practice
 """
 import argparse
@@ -701,7 +701,7 @@ def make_handler(ctl, cams):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--port", default="/dev/ttyACM0", help="serial port of the follower arm")
-    ap.add_argument("--id", default="my_follower", help="calibration id used with lerobot-calibrate")
+    ap.add_argument("--id", default="tushaar_so101_follower", help="calibration id (default: the lab arm, see calibration/)")
     ap.add_argument("--sim", action="store_true", help="simulate the arm (no hardware)")
     ap.add_argument("--camera", action="append", default=None, metavar="NAME=INDEX",
                     help="e.g. --camera wrist=0 (repeatable). Default: wrist=0 if /dev/video0 exists")

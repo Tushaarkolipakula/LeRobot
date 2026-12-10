@@ -30,7 +30,7 @@ It starts from nothing: a Windows laptop and an assembled arm. Follow the steps 
 4. [Install LeRobot 0.4.4](#4-install-lerobot-044)
 5. [Find the arm's port](#5-find-the-arms-port)
 6. [New kit only: set the motor IDs](#6-new-kit-only-set-the-motor-ids)
-7. [Calibrate the arm](#7-calibrate-the-arm)
+7. [Calibration (lab arm: use the shared file)](#7-calibration)
 8. [Check the arm without moving it](#8-check-the-arm-without-moving-it)
 9. [Run the control panel](#9-run-the-control-panel)
 10. [Using the panel](#10-using-the-panel)
@@ -122,12 +122,15 @@ uv pip install "lerobot[feetech]==0.4.4"
 
 # let your user open the arm's serial port (log out of Ubuntu and back in afterwards)
 sudo usermod -aG dialout,video $USER
+
+# get this repository (all later steps use it)
+cd ~ && git clone https://github.com/Tushaarkolipakula/LeRobot.git so101-guide
 ```
 
 Use **LeRobot 0.4.4** everywhere, including the GPU server later. Other versions changed
 names and file formats.
 
-Or run the helper script, which does the same: `bash scripts/setup_wsl.sh` (after step 9's clone).
+Or, after cloning, run the helper script, which does the same: `bash ~/so101-guide/scripts/setup_wsl.sh`.
 
 ---
 
@@ -147,7 +150,8 @@ If you get `Permission denied` on the port, you haven't logged out and back in s
 
 ## 6. New kit only: set the motor IDs
 
-Skip this if the motors were already set up (for example, a pre-assembled arm).
+**Skip this for the lab arm**: its motors are already set up.
+Skip it too if the motors were already set up (for example, a pre-assembled arm).
 For a brand-new kit, each motor needs its ID (1 to 6) written once, connecting one motor at a time
 as the tool asks:
 
@@ -158,34 +162,60 @@ Details: <https://huggingface.co/docs/lerobot/so101>
 
 ---
 
-## 7. Calibrate the arm
+## 7. Calibration
 
-Calibration teaches LeRobot the middle and the ends of each joint's range.
-Pick a name for your arm (the **ID**) and reuse it everywhere. Here: `my_follower`.
+Calibration tells LeRobot where the middle and the two ends of each joint's range are. The numbers are
+stored in two places: a file on the laptop, and the motors' own memory. Every laptop that drives
+the same arm must use the **same** file, or each laptop overwrites the motors with its own numbers,
+and poses or recordings from one laptop won't line up on another.
+
+### 7A. Using our lab arm: install the shared calibration (do NOT recalibrate)
+
+This repository ships the lab arm's calibration:
+[calibration/tushaar_so101_follower.json](calibration/tushaar_so101_follower.json).
+Install it with:
 
 ```bash
-lerobot-calibrate --robot.type=so101_follower --robot.port=/dev/ttyACM0 --robot.id=my_follower
+bash ~/so101-guide/scripts/install_calibration.sh
+```
+
+It copies the file to `~/.cache/huggingface/lerobot/calibration/robots/so_follower/tushaar_so101_follower.json`.
+If a *different* file is already there, it stops. Re-run with `--force` to replace it: the old one is backed up.
+
+Then use the ID **`tushaar_so101_follower`** in every command (`--id` / `--robot.id`).
+
+- **Do not run `lerobot-calibrate` on the lab arm.** If some LeRobot tool asks
+  *"Press ENTER to use provided calibration file … or type 'c'"*, just press **Enter**.
+  Never type `c`: that starts a new calibration and changes the values.
+- If the arm really must be recalibrated (a motor replaced, a joint reassembled), do it once, then
+  commit the new file to `calibration/` so everyone gets it.
+
+### 7B. Your own (different) arm: calibrate it yourself
+
+Skip this for the lab arm. Choose an ID for your arm and reuse it everywhere instead of
+`tushaar_so101_follower`:
+
+```bash
+lerobot-calibrate --robot.type=so101_follower --robot.port=/dev/ttyACM0 --robot.id=<your_arm_id>
 ```
 1. Move the arm by hand to the **middle** of its range and press Enter.
 2. Move **every joint through its full range** (not the wrist roll) and press Enter.
 
-The result is saved to
-`~/.cache/huggingface/lerobot/calibration/robots/so_follower/my_follower.json`.
-[examples/calibration_example.json](examples/calibration_example.json) shows what one looks like,
-but every arm's numbers differ: **always calibrate your own**.
+The result is saved to `~/.cache/huggingface/lerobot/calibration/robots/so_follower/<your_arm_id>.json`.
+Every arm's numbers differ, so never use the lab arm's file for a different arm.
 
 ---
 
 ## 8. Check the arm without moving it
 
-Clone this repository into Ubuntu, then run the **read-only** probe. It writes nothing and
-never turns torque on.
+Run the **read-only** probe. It writes nothing and never turns torque on.
 
 ```bash
-cd ~ && git clone https://github.com/Tushaarkolipakula/LeRobot.git so101-guide
 cd ~/so101-guide
-~/so101_control/.venv/bin/python scripts/probe_arm.py --port /dev/ttyACM0 --id my_follower
+~/so101_control/.venv/bin/python scripts/probe_arm.py --port /dev/ttyACM0 --id tushaar_so101_follower
 ```
+With the shared calibration installed, `calibrated: True` means the motors hold exactly the
+lab file's values.
 
 Expected: `calibrated: True`, six joint positions in degrees, temperatures around room
 temperature, and about 12 V on every motor. To see the camera formats:
@@ -206,10 +236,11 @@ Press Ctrl+C in Ubuntu to stop.
 
 **Then, the real arm:**
 1. Let the arm rest in a folded, stable pose. Remove the camera cover. Clear the area.
-2. Start the panel with your port and ID:
+2. Start the panel. Its defaults are `/dev/ttyACM0` and the lab arm's ID, so for the lab arm no options are needed.
+   For your own arm, add `--id <your_arm_id>`.
    ```bash
    cd ~/so101-guide/manual_control
-   ~/so101_control/.venv/bin/python control_panel.py --port /dev/ttyACM0 --id my_follower
+   ~/so101_control/.venv/bin/python control_panel.py
    ```
    The camera is picked up automatically if `/dev/video0` exists. Otherwise use
    `--camera wrist=1`, or `--no-camera`.
@@ -301,14 +332,15 @@ manual_control/
   index.html                   the dashboard page
 scripts/
   setup_wsl.sh                 step 4 in one go (uv, venv, LeRobot, port permissions)
+  install_calibration.sh       step 7A: install the lab arm's shared calibration
   probe_arm.py                 read-only health check of the arm
   list_camera_formats.py       which formats each camera supports (MJPG / YUYV)
   run_robot_client.py          LeRobot async robot client wrapper (for a policy server)
 docs/
   GPU_SERVER.md                remote GPU + pi0.5 setup
   TROUBLESHOOTING.md           fixes for every problem we hit
-examples/
-  calibration_example.json     what a calibration file looks like
+calibration/
+  tushaar_so101_follower.json  the lab arm's shared calibration (install with scripts/install_calibration.sh)
 ```
 
 Built on [LeRobot](https://github.com/huggingface/lerobot) by Hugging Face.

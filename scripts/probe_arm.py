@@ -5,7 +5,7 @@ Writes NOTHING to the motors and never changes torque, so the arm does not move.
 Prints: torque state, whether the motors match your calibration file, joint positions
 (degrees, gripper 0-100), temperatures, supply voltage and torque limits.
 
-  ~/so101_control/.venv/bin/python scripts/probe_arm.py --port /dev/ttyACM0 --id my_follower
+  ~/so101_control/.venv/bin/python scripts/probe_arm.py --port /dev/ttyACM0 --id tushaar_so101_follower
 """
 import argparse
 
@@ -13,12 +13,13 @@ from lerobot.robots.so_follower import SO101Follower, SO101FollowerConfig
 
 ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
 ap.add_argument("--port", default="/dev/ttyACM0")
-ap.add_argument("--id", default="my_follower", help="calibration id used with lerobot-calibrate")
+ap.add_argument("--id", default="tushaar_so101_follower", help="calibration id (default: the lab arm, see calibration/)")
 a = ap.parse_args()
 
 robot = SO101Follower(SO101FollowerConfig(port=a.port, id=a.id, use_degrees=True))
 if not robot.calibration:
-    raise SystemExit(f"No calibration file for id '{a.id}'. Run lerobot-calibrate first (README step 7).")
+    raise SystemExit(f"No calibration file for id '{a.id}'. Lab arm: run  bash scripts/install_calibration.sh  "
+                     "(README 7A). Your own arm: calibrate it and pass --id (README 7B).")
 bus = robot.bus
 bus.connect()
 try:
