@@ -325,6 +325,21 @@ class Controller:
         self.set_targets(self.poses[name])
         self.event(f"Moving to pose: {name}")
 
+    def go_start(self):
+        """Drive to the saved demo start pose ('record_start') at the speed cap, motors on (holds in place first)."""
+        with self.lock:
+            self._need_conn()
+            if START_POSE not in self.poses:
+                raise RuntimeError("No start pose yet: put the arm where demos should start, then 'Save as start pose'")
+            if self.frozen:
+                raise RuntimeError(f"Motion frozen: {self.frozen}. Clear it first.")
+            self._halt_autopilot("going to the start pose")
+            self.parking, self.play = False, None
+            if not all(self.torque.values()):
+                self.set_torque("all", True)  # goal = where it is now -> no jump, then drive slowly
+            self.set_targets(self.poses[START_POSE])
+            self.event("Moving to the start pose")
+
     def delete_pose(self, name):
         with self.lock:
             self.poses.pop(name, None)
@@ -624,6 +639,7 @@ class Camera:
 DEMO_START = {"shoulder_pan": 0.2, "shoulder_lift": -34.6, "elbow_flex": -17.3,
               "wrist_flex": 99.0, "wrist_roll": -89.2, "gripper": 5.2}
 POLICY_HZ = 30
+START_POSE = "record_start"  # saved pose every demo (and autopilot run) starts from
 
 
 class Autopilot:
@@ -873,7 +889,7 @@ class DemoRecorder:
                     "images": e["n_img"]},
                 "datasets": self._datasets()}
 
-    def start(self, dataset, task):
+    def start(self, dataset, task, limp=False):
         import re
         dataset, task = dataset.strip(), " ".join(task.strip().split())
         if not re.fullmatch(r"[a-z0-9_]{1,40}", dataset):
@@ -889,6 +905,9 @@ class DemoRecorder:
                 raise RuntimeError("Already recording")
             if self.ctl.autopilot and self.ctl.autopilot.running:
                 raise RuntimeError("Stop the autopilot first")
+            if limp and any(self.ctl.torque.values()):
+                self.ctl.set_torque("all", False)  # the page asked the user to hold the arm first
+                self.ctl.event("Arm limp for a hand-guided demo")
             d = self.root / dataset
             d.mkdir(parents=True, exist_ok=True)
             for old in d.glob("episode_*.partial"):
@@ -1050,6 +1069,8 @@ def make_handler(ctl, cams, ap, rec):
                 "/api/pose/go": lambda: ctl.go_pose(body["name"]),
                 "/api/pose/delete": lambda: ctl.delete_pose(body["name"]),
                 "/api/park": lambda: ctl.park(),
+                "/api/start_pose/save": lambda: ctl.save_pose(START_POSE),
+                "/api/start_pose/go": lambda: ctl.go_start(),
                 "/api/clear_freeze": lambda: ctl.clear_freeze(),
                 "/api/rec/start": lambda: ctl.rec_start(),
                 "/api/rec/stop": lambda: ctl.rec_stop(body.get("name", "")),
@@ -1062,7 +1083,7 @@ def make_handler(ctl, cams, ap, rec):
                 "/api/ap/start": lambda: ap.start(body.get("mode", "dry")),
                 "/api/ap/stop": lambda: ap.halt("stopped from the page"),
                 "/api/ap/load": lambda: ap.load_model(body["name"]),
-                "/api/demo/start": lambda: rec.start(body.get("dataset", ""), body.get("task", "")),
+                "/api/demo/start": lambda: rec.start(body.get("dataset", ""), body.get("task", ""), bool(body.get("limp"))),
                 "/api/demo/save": lambda: rec.save(),
                 "/api/demo/discard": lambda: rec.discard(),
             }

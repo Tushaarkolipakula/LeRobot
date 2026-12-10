@@ -63,7 +63,16 @@ under *1 · Calibration offsets*; the 25° jump limit is `max_jump` in `autopilo
 
 ## 2. Teach it a new task
 
+**Start pose (once):** every demo, and every Autopilot run, should start from the same arm pose, for example
+stretched up so the wrist camera sees the whole table. Move the arm there (by hand while limp, or with keys
+while holding) and press **Save as start pose** in the Record demos card. The card then shows
+*✓ at the start pose* or how far away the arm is. **⤢ Go to start pose** (in both cards) turns the motors on in place and
+drives the arm there slowly, at the panel's speed limit.
+
 **Record** (Record demos card):
+0. Press **⤢ Go to start pose**, then hold the arm with your hand. With *Go limp when I press Start* ticked
+   (the default), **Start** asks you to confirm, then turns the motors off so you can guide it. Untick it to
+   record with keys/gamepad while holding instead.
 1. **Dataset**: a short name for the task, lowercase (`box_tray`, `cup_stack`).
    **Task**: the sentence you will type later (`stack the red cup on the blue cup`). Use **exactly the
    same sentence** for every demo of a task.
@@ -93,7 +102,8 @@ On the server, `so101_train.py`:
 4. **Registers** the model in `registry.json` with its task sentences, then restarts the policy server.
 
 **Use it:** when the log says `DONE`, open the Autopilot card. Choose **v1** under Model, press **Load**
-(about 1–2 min), type one of its task sentences (the box suggests them), then dry run and start as above.
+(about 1–2 min), type one of its task sentences (the box suggests them), press **⤢ Go to start pose**, then dry run
+and start as above.
 Models trained here use **our** calibration, so they need no offsets.
 
 One model can know many tasks: record each task under its own sentence, then train once on all of them.

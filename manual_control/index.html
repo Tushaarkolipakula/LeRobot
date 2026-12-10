@@ -135,6 +135,7 @@
           <span class="muted" style="margin-left:auto">steps/chunk</span><input id="apSteps" type="number" min="5" max="50" style="width:52px">
           <span class="muted">limit s</span><input id="apSecs" type="number" min="5" max="300" style="width:56px"></div>
       </details>
+      <button id="apGoStart" style="width:100%;margin-bottom:6px" title="Motors ON, drives slowly to the saved start pose (the pose your demos start from)">⤢ Go to start pose</button>
       <div class="row">
         <button id="apDry" style="flex:1" title="The model looks and plans, the arm does not move">2 · Dry run (no motion)</button>
         <button id="apLive" class="danger" style="flex:1" title="The arm moves by itself. STOP / Space ends it.">3 · ▶ Start autopilot</button>
@@ -153,14 +154,21 @@
       <div class="row"><span class="muted" style="width:56px">Dataset</span><input id="dmSet" type="text" placeholder="e.g. box_tray" style="flex:1"></div>
       <div class="row"><span class="muted" style="width:56px">Task</span><input id="dmTask" type="text" list="dmTasks" placeholder="e.g. put the box in the pink tray" style="flex:1"><datalist id="dmTasks"></datalist></div>
       <div class="row">
+        <button id="dmGoStart" style="flex:1" title="Motors ON, drives slowly to the saved start pose">⤢ Go to start pose</button>
+        <button id="dmSetStart" title="Save where the arm is now as the start pose for every demo">Save as start pose</button>
+      </div>
+      <div id="dmStartInfo" class="muted" style="font-size:12px;margin-bottom:4px"></div>
+      <label class="muted" style="font-size:12px;display:block;margin-bottom:6px"><input type="checkbox" id="dmLimp" checked>
+        Go limp when I press Start, so I can guide it by hand (hold the arm first)</label>
+      <div class="row">
         <button id="dmStart" style="flex:1">● Start episode</button>
         <button id="dmSave" style="flex:1;display:none">✓ Save episode</button>
         <button id="dmDiscard" class="danger" style="flex:1;display:none">✕ Discard</button>
       </div>
       <div id="dmStat" class="muted"></div>
       <div class="list" id="dmSets"></div>
-      <p class="muted" style="margin:6px 0 0;font-size:12px">Each episode: set up the scene, Start, do the task once (by hand with the arm limp,
-        or with keys/gamepad while Holding), Save. Keep your hand behind the wrist, out of the camera. Aim for 50+ episodes per task, varying where things are.</p>
+      <p class="muted" style="margin:6px 0 0;font-size:12px">Each episode: set up the scene, Go to start pose, hold the arm, Start, do the task once (by hand with the arm limp,
+        or with keys/gamepad while Holding: untick "Go limp"), Save. Keep your hand behind the wrist, out of the camera. Aim for 50+ episodes per task, varying where things are.</p>
     </div>
 
     <div class="card">
@@ -453,7 +461,15 @@ async function apModels() {
 apModels();
 $("apLoad").onclick = () => { const n = $("apModel").value; if (n && confirm(`Load model "${n}" on the GPU server? Takes about 1-2 minutes.`)) post("/api/ap/load", {name: n}); };
 let apInfoCache = {};
-$("dmStart").onclick = () => post("/api/demo/start", {dataset: $("dmSet").value.trim(), task: $("dmTask").value});
+$("dmGoStart").onclick = $("apGoStart").onclick = () => post("/api/start_pose/go");
+$("dmSetStart").onclick = () => {
+  if (!(S.poses && S.poses.record_start) || confirm("Replace the saved start pose with where the arm is now?")) post("/api/start_pose/save");
+};
+$("dmStart").onclick = () => {
+  const limp = $("dmLimp").checked && J.some(j => S.torque[j]);
+  if (limp && !confirm("The motors turn OFF as recording starts. Hold the arm with your hand now so it does not drop. Start?")) return;
+  post("/api/demo/start", {dataset: $("dmSet").value.trim(), task: $("dmTask").value, limp});
+};
 $("dmSave").onclick = () => post("/api/demo/save");
 $("dmDiscard").onclick = () => post("/api/demo/discard");
 let dmKey = "";
@@ -462,7 +478,14 @@ function dmRender() {
   const rec = d.recording;
   $("dmStart").style.display = rec ? "none" : "block";
   $("dmSave").style.display = $("dmDiscard").style.display = rec ? "block" : "none";
-  $("dmStart").disabled = !S.connected || (S.autopilot && S.autopilot.running);
+  const apRun = !!(S.autopilot && S.autopilot.running);
+  $("dmStart").disabled = !S.connected || apRun;
+  const sp = S.poses && S.poses.record_start;
+  const dist = sp && S.connected ? Math.max(...J.map(j => Math.abs(S.present[j] - sp[j]))) : null;
+  $("dmStartInfo").innerHTML = !sp ? '<span class="warn">No start pose yet: move the arm to where every demo should start (e.g. stretched out, seeing the whole table), then "Save as start pose".</span>'
+    : dist == null ? "start pose saved" : dist < 4 ? '<span style="color:var(--ok)">✓ at the start pose</span>' : `start pose saved · arm is ${dist.toFixed(0)}° away from it`;
+  $("dmGoStart").disabled = $("apGoStart").disabled = !S.connected || !sp || !!rec || apRun;
+  $("dmSetStart").disabled = !S.connected || !!rec;
   $("dmStat").innerHTML = rec ? `<span class="error">● REC</span> ${esc(rec.dataset)} #${rec.episode} · ${rec.seconds}s · ${rec.frames} frames · ${rec.images} images · "${esc(rec.task)}"` : "";
   const key = JSON.stringify(d.datasets);
   if (key !== dmKey) {
