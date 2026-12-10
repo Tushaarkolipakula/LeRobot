@@ -90,6 +90,7 @@ calibration. (A limp, hand-guided demo has no motor commands. Its action is the 
 cd ~/so101_control/manual_control
 bash train_on_server.sh v1                 # all your recordings + Siddharth's 50 box→tray demos
 bash train_on_server.sh v1 --no-siddharth  # only your recordings
+bash train_on_server.sh v1 --no-siddharth --only black_box   # only these dataset folders (comma-separated)
 STEPS=30000 bash train_on_server.sh v2     # longer (default 20000 steps ≈ 7–8 h)
 ssh so101-gpu "tail -f /mnt/disk2/tushaar/so101_system/logs/pipeline_v1.log"   # progress
 ```
@@ -100,6 +101,9 @@ On the server, `so101_train.py`:
 3. **Fine-tunes pi0.5** with LoRA, starting from Siddharth's model. It uses MEAN_STD stats from the new dataset,
    frozen vision and a hard GPU-memory cap.
 4. **Registers** the model in `registry.json` with its task sentences, then restarts the policy server.
+
+It prints what it will train on (demos per task sentence) before starting. When it says *Started training*,
+the laptop can be closed: everything runs on the server.
 
 **Use it:** when the log says `DONE`, open the Autopilot card. Choose **v1** under Model, press **Load**
 (about 1–2 min), type one of its task sentences (the box suggests them), press **⤢ Go to start pose**, then dry run
