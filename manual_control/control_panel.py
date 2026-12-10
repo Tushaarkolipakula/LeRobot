@@ -27,6 +27,7 @@ Usage (inside WSL):
 import argparse
 import json
 import logging
+import os
 import shutil
 import threading
 import time
@@ -685,6 +686,84 @@ PARK_GRIPPER_WAIT = 3.0  # s Park waits for a gripper that cannot reach 'rest' (
 START_POSE = "record_start"  # saved pose every demo (and autopilot run) starts from
 
 
+class Tunnel:
+    """Keeps the SSH tunnel to the GPU policy server open, so nobody has to type the ssh -L command.
+
+    Every few seconds: if the local port answers, all is well (also when someone opened the tunnel by hand).
+    If not, start `ssh -N -L port:127.0.0.1:port host` (key login only, never asks for a password) and
+    retry with growing pauses when that fails. ServerAlive options make a dead connection close by itself,
+    after which it is reopened. The ssh process is ended when the panel quits.
+    """
+
+    def __init__(self, ctl, url, host):
+        import atexit
+        import urllib.parse
+
+        u = urllib.parse.urlparse(url)
+        self.ctl, self.host, self.port = ctl, host, u.port or 80
+        self.state, self.proc, self.last_err, self.stopped = "starting", None, None, False
+        if u.hostname not in ("127.0.0.1", "localhost"):
+            self.state = "not used (policy URL is not local)"
+            return
+        atexit.register(self.close)
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def port_open(self):
+        import socket
+        try:
+            socket.create_connection(("127.0.0.1", self.port), timeout=0.5).close()
+            return True
+        except OSError:
+            return False
+
+    def _open(self):
+        import subprocess
+        cmd = ["ssh", "-N", "-o", "BatchMode=yes", "-o", "ExitOnForwardFailure=yes", "-o", "ConnectTimeout=10",
+               "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3",
+               "-L", f"{self.port}:127.0.0.1:{self.port}", self.host]
+        self.proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                     stderr=subprocess.PIPE, start_new_session=True)
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < 15:
+            if self.port_open():
+                return None
+            if self.proc.poll() is not None:
+                err = self.proc.stderr.read().decode(errors="replace").strip().splitlines()
+                return err[-1] if err else f"ssh exited with code {self.proc.returncode}"
+            time.sleep(0.3)
+        return "ssh did not open the port within 15 s"
+
+    def _run(self):
+        pause = 5
+        while not self.stopped:
+            if self.port_open():
+                if self.state != "open":
+                    self.ctl.event(f"Tunnel to the GPU server ({self.host}) is open")
+                self.state, pause = "open", 5
+            elif self.proc is not None and self.proc.poll() is None and self.state == "open":
+                self.state = "reconnecting"  # ssh alive but port closed: let it settle, then retry
+            else:
+                if self.proc is not None and self.proc.poll() is None:
+                    self.proc.terminate()
+                self.state = "opening"
+                err = self._open()
+                if err is None:
+                    self.ctl.event(f"Opened the SSH tunnel to the GPU server ({self.host})")
+                    self.state, pause = "open", 5
+                else:
+                    self.state = f"failed: {err}"
+                    if err != self.last_err:
+                        self.ctl.event(f"Could not open the SSH tunnel to {self.host}: {err}", "warn")
+                    pause = min(60, pause * 2)
+                self.last_err = err
+            time.sleep(pause)
+
+    def close(self):
+        self.stopped = True
+        if self.proc is not None and self.proc.poll() is None:
+            self.proc.terminate()
+
+
 class Autopilot:
     """Runs a remote policy (policy_server.py on the GPU, via SSH tunnel) through the panel's safety layer.
 
@@ -707,6 +786,7 @@ class Autopilot:
         self.running, self.mode = False, None
         self.status = {}
         self.fps, self.use_offsets, self.active_offsets = POLICY_HZ, True, dict(self.offsets)
+        self.tunnel = None  # set by main()
 
     def _save(self):
         self.path.write_text(json.dumps({"task": self.task, "offsets": self.offsets, "measured": self.measured,
@@ -727,8 +807,10 @@ class Autopilot:
         try:
             return {"ok": True, **self._get("/info")}
         except Exception as e:  # noqa: BLE001
-            return {"ok": False, "error": f"policy server not reachable at {self.url} ({e.__class__.__name__}). "
-                                          "Is the SSH tunnel open?"}
+            t = self.tunnel.state if self.tunnel else "off (--no-tunnel)"
+            hint = ("the tunnel is open, so the policy server on the GPU is not running (tmux so101_policy; "
+                    "it is paused while a model trains)" if t == "open" else f"SSH tunnel: {t}")
+            return {"ok": False, "error": f"policy server not reachable ({e.__class__.__name__}): {hint}"}
 
     def models(self):
         try:
@@ -1157,6 +1239,9 @@ def main():
     ap.add_argument("--http-port", type=int, default=8765)
     ap.add_argument("--policy-url", default="http://127.0.0.1:8770",
                     help="AI policy server for the Autopilot (reached through an SSH tunnel)")
+    ap.add_argument("--tunnel-host", default=os.environ.get("SO101_SERVER", "so101-gpu"),
+                    help="ssh host the panel opens the policy tunnel to (default: so101-gpu)")
+    ap.add_argument("--no-tunnel", action="store_true", help="do not open the SSH tunnel automatically")
     a = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s", datefmt="%H:%M:%S")
 
@@ -1169,6 +1254,8 @@ def main():
         name, idx = spec.split("=")
         cams[name] = Camera(int(idx) if idx.isdigit() else idx)
     pilot = Autopilot(ctl, cams, a.policy_url, HERE / ("autopilot_sim.json" if a.sim else "autopilot.json"))
+    if not a.no_tunnel:
+        pilot.tunnel = Tunnel(ctl, a.policy_url, a.tunnel_host)
     ctl.autopilot = pilot
     recorder = DemoRecorder(ctl, cams, HERE.parent / ("recordings_sim" if a.sim else "recordings"), a.id)
     srv = ThreadingHTTPServer((a.host, a.http_port), make_handler(ctl, cams, pilot, recorder))

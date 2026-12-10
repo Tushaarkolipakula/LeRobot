@@ -20,12 +20,11 @@ What has been tested: `put the box in the pink tray` with Siddharth's model, liv
 ## 0. Once per laptop session
 
 1. Panel running and **Connected** (README steps 3 and 9).
-2. Tunnel to the policy server (inside Ubuntu). If it says *Address already in use*, the tunnel is already open:
-   ```bash
-   ssh -f -N -o ExitOnForwardFailure=yes -L 8770:127.0.0.1:8770 so101-gpu
-   curl -s localhost:8770/info | head -c 80     # → {"loaded": "box_tray_siddharth", ...
-   ```
-   The Autopilot card should show **● ready · model box_tray_siddharth**.
+2. Nothing else: **the panel opens the SSH tunnel to the GPU server by itself** when it starts, and reopens
+   it if the connection drops. The panel log shows *Opened the SSH tunnel to the GPU server (so101-gpu)*.
+   The Autopilot card should show **● ready · model …**.
+   (Other server: `--tunnel-host <ssh alias>`. Turn it off with `--no-tunnel`. Opening it by hand still works:
+   `ssh -f -N -L 8770:127.0.0.1:8770 so101-gpu`.)
 
 ## 1. Run the box → tray task (Siddharth's model)
 
@@ -133,7 +132,7 @@ on the laptop before running the two laptop scripts.
 
 | Symptom | Fix |
 |---|---|
-| Card: *policy server not reachable* | Open the tunnel (section 0). On the server: `tmux ls` should show `so101_policy`. |
+| Card: *policy server not reachable* | The message says why. *SSH tunnel: failed …*: check the laptop's internet and `ssh so101-gpu` working. *tunnel is open*: the policy server is not running. It is paused while a model trains; otherwise check `tmux ls` on the server for `so101_policy`. |
 | Card: *still loading* | Loading takes 1–2 min after **Load** or after training. |
 | Arm hovers / moves a little in place | Wrong offsets: `measure_offsets.sh`, then dry run. Large *first step jump* = wrong offsets or wrong start pose. |
 | Stops with *model wanted an instant jump* | Start pose too far from the demos, or bad offsets. |
