@@ -206,6 +206,7 @@ class Controller:
         self.jog_t = 0.0
         self.client_t = 0.0
         self.parking = False
+        self.park_body_t = None     # when the body reached 'rest' during Park
         self.frozen = None          # reason string while motion is frozen
         self.errors = 0
         self.events = deque(maxlen=40)
@@ -368,7 +369,7 @@ class Controller:
             self.frozen = None  # Park must always be possible
             self._halt_autopilot("Park pressed")
             self.set_targets(self.poses["rest"])
-            self.parking = True
+            self.parking, self.park_body_t = True, None
             self.event("Parking: moving to 'rest', torque turns off when there")
 
     # ---- teach & replay
@@ -524,12 +525,37 @@ class Controller:
         if goals:
             self.hw.write_goals(goals)
 
-        if self.parking and all(abs(self.present[j] - self.poses["rest"][j]) < 4 for j in JOINTS if j != "wrist_roll"):
-            self.parking = False
-            self.hw.torque(JOINTS, False)
-            for j in JOINTS:
+        if self.parking:
+            self._park_check(now)
+
+    def _park_check(self, now):
+        """Finish Park once the body is at 'rest'. The gripper may be jammed on an object or have tripped its
+        overload protection: then wait at most PARK_GRIPPER_WAIT s for it instead of holding forever."""
+        rest = self.poses["rest"]
+        body_ok = all(abs(self.present[j] - rest[j]) < 4 for j in JOINTS if j not in ("wrist_roll", "gripper"))
+        if not body_ok:
+            self.park_body_t = None
+            return
+        if self.park_body_t is None:
+            self.park_body_t = now
+        grip_ok = abs(self.present["gripper"] - rest["gripper"]) < 4
+        if not grip_ok and now - self.park_body_t < PARK_GRIPPER_WAIT:
+            return
+        self.parking = False
+        self.hw.torque([j for j in JOINTS if j != "gripper"], False)  # body first: it is resting, nothing drops
+        for j in JOINTS:
+            if j != "gripper":
                 self.torque[j] = False
-            self.event("Parked at 'rest'. Torque OFF.")
+        try:
+            self.hw.torque(["gripper"], False)
+            self.torque["gripper"] = False
+        except Exception as e:  # noqa: BLE001  e.g. the motor's overload protection has tripped
+            self.event(f"Parked, but the gripper motor did not answer ({str(e)[:80]}). Check nothing is stuck in "
+                       "the gripper, then unplug the arm's 12 V power for 5 s to reset it.", "error")
+            return
+        self.event("Parked at 'rest'. Torque OFF." if grip_ok else
+                   f"Parked at 'rest'. Torque OFF. (Gripper stopped at {self.present['gripper']:.0f} instead of "
+                   f"{rest['gripper']:.0f}: is something in it?)", "info" if grip_ok else "warn")
 
     def _check_telemetry(self, now):
         telem = self.hw.telemetry()
@@ -655,6 +681,7 @@ class Camera:
 DEMO_START = {"shoulder_pan": 0.2, "shoulder_lift": -34.6, "elbow_flex": -17.3,
               "wrist_flex": 99.0, "wrist_roll": -89.2, "gripper": 5.2}
 POLICY_HZ = 30
+PARK_GRIPPER_WAIT = 3.0  # s Park waits for a gripper that cannot reach 'rest' (jammed) before turning off
 START_POSE = "record_start"  # saved pose every demo (and autopilot run) starts from
 
 
