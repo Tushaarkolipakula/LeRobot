@@ -78,9 +78,25 @@ class Hardware:
 
     def connect(self):
         """Returns True if the arm was already torqued (left holding by a previous session)."""
+        if self.bus.is_connected:  # left open by an earlier attempt that failed halfway
+            self.bus.disconnect(disable_torque=False)
+        try:
+            self.bus.connect()  # opens the port, then pings every motor
+            return self._setup()
+        except Exception as e:
+            if self.bus.is_connected:  # close the port again, so the next Connect starts clean
+                try:
+                    self.bus.disconnect(disable_torque=False)
+                except Exception:  # noqa: BLE001
+                    pass
+            if "Missing motor IDs" in str(e):
+                raise RuntimeError("The motors are not answering. Is the arm's 12 V power plugged in and on? "
+                                   "(USB alone powers only the controller board.) Then press Connect again.") from e
+            raise
+
+    def _setup(self):
         from lerobot.motors.feetech import OperatingMode
 
-        self.bus.connect()
         enabled = self.bus.sync_read("Torque_Enable", normalize=False)
         if any(enabled.values()):
             # Arm is holding a pose. Do NOT disable torque (it would drop). Hold where it is.
