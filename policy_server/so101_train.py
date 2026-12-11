@@ -28,11 +28,51 @@ FPS = 30
 LIMP_LEAD = 2  # limp (hand-guided) frames: action = position LIMP_LEAD frames later
 
 
-def features():
+def features(cameras):
     names = [f"{j}.pos" for j in JOINTS]
-    return {"observation.state": {"dtype": "float32", "shape": (6,), "names": names},
-            "action": {"dtype": "float32", "shape": (6,), "names": names},
-            "observation.images.wrist": {"dtype": "video", "shape": (480, 640, 3), "names": ["height", "width", "channels"]}}
+    f = {"observation.state": {"dtype": "float32", "shape": (6,), "names": names},
+         "action": {"dtype": "float32", "shape": (6,), "names": names}}
+    for cam in cameras:  # wrist (on the gripper) + front (whole table), like LIBERO's wrist + agent view
+        f[f"observation.images.{cam}"] = {"dtype": "video", "shape": (480, 640, 3), "names": ["height", "width", "channels"]}
+    return f
+
+
+def episode_cameras(m):
+    """Cameras an episode recorded (episodes from before the second camera have only the wrist)."""
+    return m.get("cameras") or ["wrist"]
+
+
+def recording_episodes(rec_root, datasets=None):
+    for ep_json in sorted(Path(rec_root).glob("*/episode_*/episode.json")):
+        if datasets and ep_json.parent.parent.name not in datasets:
+            continue
+        yield ep_json
+
+
+def order_cameras(cams):
+    return sorted(set(cams), key=lambda c: (c != "wrist", c != "front", c))
+
+
+def prepare_init(init, cameras, log):
+    """lerobot-train keeps the starting model's list of cameras, so a camera it has never seen would be silently
+    ignored. Make a copy of the starting model (same weights, symlinked) whose config lists our cameras."""
+    init = Path(init)
+    cfg = json.loads((init / "config.json").read_text())
+    have = [k.split(".")[-1] for k in cfg["input_features"] if k.startswith("observation.images.")]
+    if have == list(cameras):
+        return init
+    out = HOME / "init_models" / f"{init.parent.name}_{init.name}__{'_'.join(cameras)}"
+    out.mkdir(parents=True, exist_ok=True)
+    for f in init.iterdir():
+        if f.name != "config.json" and not (out / f.name).exists():
+            (out / f.name).symlink_to(f.resolve())
+    feats = {k: v for k, v in cfg["input_features"].items() if not k.startswith("observation.images.")}
+    for cam in cameras:
+        feats[f"observation.images.{cam}"] = {"type": "VISUAL", "shape": [3, 480, 640]}
+    cfg["input_features"] = feats
+    (out / "config.json").write_text(json.dumps(cfg, indent=4))
+    log(f"starting model {init} sees {have}; using {out} (same weights) that sees {list(cameras)}")
+    return out
 
 
 def add_siddharth(ds, offsets, log):
@@ -76,24 +116,34 @@ def add_siddharth(ds, offsets, log):
     return n_eps
 
 
-def add_recordings(ds, rec_root, log, datasets=None):
+def add_recordings(ds, rec_root, log, cameras, datasets=None):
     from PIL import Image
-    n = 0
-    for ep_json in sorted(Path(rec_root).glob("*/episode_*/episode.json")):
-        if datasets and ep_json.parent.parent.name not in datasets:
-            continue
+    n, skipped = 0, []
+    for ep_json in recording_episodes(rec_root, datasets):
         m = json.loads(ep_json.read_text())
+        name = f"{ep_json.parent.parent.name}/{ep_json.parent.name}"
+        if not set(cameras) <= set(episode_cameras(m)):
+            skipped.append(name)
+            continue
         fr = m["frames"]
         states = np.array([f["state"] for f in fr], np.float32)
-        cache = {}
+        cache = {}  # camera -> (file, image): a camera image repeats over frames until the next one arrived
         for i, f in enumerate(fr):
-            if f["img"] not in cache:
-                cache = {f["img"]: np.asarray(Image.open(ep_json.parent / f["img"]).convert("RGB").resize((640, 480)))}
-            action = np.asarray(f["action"], np.float32) if f["action"] is not None else states[min(i + LIMP_LEAD, len(fr) - 1)]
-            ds.add_frame({"observation.state": states[i], "action": action,
-                          "observation.images.wrist": cache[f["img"]], "task": m["task"]})
+            files = f.get("imgs") or {"wrist": f["img"]}
+            frame = {"observation.state": states[i], "task": m["task"],
+                     "action": np.asarray(f["action"], np.float32) if f["action"] is not None
+                     else states[min(i + LIMP_LEAD, len(fr) - 1)]}
+            for cam in cameras:
+                if cache.get(cam, (None,))[0] != files[cam]:
+                    img = Image.open(ep_json.parent / files[cam]).convert("RGB").resize((640, 480))
+                    cache[cam] = (files[cam], np.asarray(img))
+                frame[f"observation.images.{cam}"] = cache[cam][1]
+            ds.add_frame(frame)
         ds.save_episode(); n += 1
-        log(f"recording {ep_json.parent.parent.name}/{ep_json.parent.name}: {len(fr)} frames, '{m['task']}'")
+        log(f"recording {name}: {len(fr)} frames, '{m['task']}'")
+    if skipped:
+        log(f"SKIPPED {len(skipped)} episodes recorded without camera(s) {cameras} "
+            f"(e.g. {', '.join(skipped[:3])}): record them again with all cameras, or train with --cameras wrist")
     return n
 
 
@@ -102,10 +152,17 @@ def build(a, log):
     out = HOME / "datasets" / a.name
     if out.exists():
         shutil.rmtree(out)  # derived data: always rebuilt from recordings
-    ds = LeRobotDataset.create(repo_id=f"local/so101_{a.name}", fps=FPS, features=features(), root=out,
+    cameras = a.cameras or order_cameras(c for ep in recording_episodes(a.recordings, a.datasets)
+                                         for c in episode_cameras(json.loads(ep.read_text())))
+    cameras = order_cameras(cameras or ["wrist"])
+    log(f"cameras: {cameras}")
+    ds = LeRobotDataset.create(repo_id=f"local/so101_{a.name}", fps=FPS, features=features(cameras), root=out,
                                robot_type="so_follower", use_videos=True)
-    n_sid = add_siddharth(ds, json.loads(Path(a.offsets).read_text())["offsets"], log) if a.include_siddharth else 0
-    n_rec = add_recordings(ds, a.recordings, log, a.datasets) if a.recordings else 0
+    use_sid = a.include_siddharth and cameras == ["wrist"]
+    if a.include_siddharth and not use_sid:
+        log("Siddharth's demos have only the wrist camera: left out of this multi-camera dataset")
+    n_sid = add_siddharth(ds, json.loads(Path(a.offsets).read_text())["offsets"], log) if use_sid else 0
+    n_rec = add_recordings(ds, a.recordings, log, cameras, a.datasets) if a.recordings else 0
     ds.finalize()
     if n_sid + n_rec == 0:
         raise SystemExit("No episodes found")
@@ -134,7 +191,10 @@ def train(a, dataset, log):
     targets = (r"(.*\.gemma_expert\..*\.(self_attn\.(q|k|v|o)_proj|mlp\.(gate|up|down)_proj)"
                r"|.*\.language_model\..*\.self_attn\.(q|v)_proj"
                r"|model\.(action_in_proj|action_out_proj|time_mlp_in|time_mlp_out))")
-    cmd = [str(ENV / "python"), "-u", str(HOME / "capped_train.py"), f"--policy.path={a.init}",
+    info = json.loads((Path(dataset) / "meta/info.json").read_text())
+    cameras = [k.split(".")[-1] for k in info["features"] if k.startswith("observation.images.")]
+    init = prepare_init(a.init, cameras, log)
+    cmd = [str(ENV / "python"), "-u", str(HOME / "capped_train.py"), f"--policy.path={init}",
            f"--dataset.repo_id=local/so101_{a.name}",
            f"--dataset.root={dataset}", f"--output_dir={run}", f"--job_name=so101_{a.name}", f"--steps={a.steps}",
            f"--batch_size={a.batch_size}", f"--save_freq={a.save_freq}", "--log_freq=100", "--num_workers=8",
@@ -144,8 +204,16 @@ def train(a, dataset, log):
     log("train: " + " ".join(cmd))
     env = {**os.environ, "HF_HOME": HF_HOME, "HF_HUB_OFFLINE": "1", "TOKENIZERS_PARALLELISM": "false",
            "GPU_FRACTION": str(a.gpu_fraction)}
-    with open(HOME / "logs" / f"train_{a.name}.log", "a") as f:
+    logp = HOME / "logs" / f"train_{a.name}.log"
+    with open(logp, "a") as f:
         code = subprocess.run(cmd, env=env, stdout=f, stderr=subprocess.STDOUT).returncode
+    if code and a.batch_size > 1 and "OutOfMemoryError" in logp.read_text(errors="ignore")[-20000:]:
+        # more cameras = more image tokens = more memory: retry at half the batch
+        log(f"out of GPU memory at batch {a.batch_size}: retrying at batch {a.batch_size // 2}")
+        cmd = [c if not c.startswith("--batch_size=") else f"--batch_size={a.batch_size // 2}" for c in cmd]
+        shutil.move(str(run), str(run) + f".oom_{int(time.time())}")
+        with open(logp, "a") as f:
+            code = subprocess.run(cmd, env=env, stdout=f, stderr=subprocess.STDOUT).returncode
     if code:
         raise SystemExit(f"lerobot-train failed (exit {code}); see logs/train_{a.name}.log")
     last = run / "checkpoints" / "last" / "pretrained_model"
@@ -159,10 +227,14 @@ def register(a, model_dir, dataset, log):
     tasks = sorted(pd.read_parquet(Path(dataset) / "meta/tasks.parquet").reset_index()["task"].tolist())
     reg_path = HOME / "registry.json"
     reg = json.loads(reg_path.read_text())
+    info = json.loads((Path(dataset) / "meta/info.json").read_text())
+    cameras = [k.split(".")[-1] for k in info["features"] if k.startswith("observation.images.")]
     reg["models"][a.name] = {"path": str(model_dir), "fps": FPS, "tasks": tasks, "calibration": "ours",
+                             "cameras": cameras,
                              "note": f"trained {time.strftime('%Y-%m-%d')} on {dataset.name}, {a.steps} steps"}
+    reg["default"] = a.name  # the policy server comes back with the new model already loaded
     tmp = reg_path.with_suffix(".tmp"); tmp.write_text(json.dumps(reg, indent=2)); tmp.replace(reg_path)
-    log(f"registered model '{a.name}' with tasks {tasks}")
+    log(f"registered model '{a.name}' with tasks {tasks}, cameras {cameras}")
 
 
 # ---- lab server only: the LIBERO v3 curriculum (tmux pi05_curriculum_v3) is paused while robot training runs.
@@ -200,6 +272,8 @@ def main():
     ap.add_argument("--name", required=True, help="model/dataset name, e.g. v1")
     ap.add_argument("--recordings", default=str(HOME / "recordings"))
     ap.add_argument("--datasets", nargs="*", help="only these recording folders (default: all)")
+    ap.add_argument("--cameras", nargs="*", help="cameras to train with (default: every camera the recordings have; "
+                                                   "episodes missing one are skipped)")
     ap.add_argument("--include-siddharth", action="store_true", help="add the 50 box->tray demos (needs --offsets)")
     ap.add_argument("--offsets", help="JSON with {'offsets': {joint: deg}}: his value = ours + offset")
     ap.add_argument("--init", default=str(INIT_MODEL), help="model to start from")
@@ -230,13 +304,16 @@ def main():
         model = train(a, dataset, log)
         register(a, model, dataset, log)
     finally:
-        cmd = (f"cd {HOME} && HF_HOME={HF_HOME} HF_HUB_OFFLINE=1 {ENV}/python -u policy_server.py "
-               "--registry registry.json --gpu-fraction 0.42 2>&1 | tee -a logs/policy_server.log; exec bash")
+        # restarts itself if it ever exits (it once vanished without an error, leaving the Autopilot with nothing)
+        cmd = (f"cd {HOME} && while true; do HF_HOME={HF_HOME} HF_HUB_OFFLINE=1 {ENV}/python -u policy_server.py "
+               "--registry registry.json --gpu-fraction 0.42 2>&1 | tee -a logs/policy_server.log; "
+               "echo \"$(date) policy server exited: restarting in 30 s (Ctrl+C to stop)\" | tee -a logs/policy_server.log; "
+               "sleep 30; done")
         subprocess.run(["tmux", "new-session", "-d", "-s", "so101_policy", cmd])
         log("restarted the policy server")
         if v3_paused:
             resume_v3(log)
-    log("DONE: load it in the panel's Autopilot card (Model -> Load)")
+    log("DONE: it is loaded on the policy server (in about 2 min): pick it in the Autopilot card")
 
 
 if __name__ == "__main__":

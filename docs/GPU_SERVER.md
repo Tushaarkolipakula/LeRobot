@@ -1,8 +1,9 @@
 # Running a policy (pi0.5) on a remote GPU server
 
-> **Status: not yet run end-to-end.** The laptop side, the SSH setup and the server
-> environment below were set up and checked. Running pi0.5 on the arm has **not** been done yet.
-> Steps marked ⚠ are where we expect problems. Please report what works.
+> **Which route?** The panel's **Autopilot** (README parts C–F, [AUTOPILOT.md](AUTOPILOT.md)) is the route we use
+> and that works on the real arm: `policy_server/setup_server.sh` sets it all up. Section 1 below (SSH key) is
+> needed for it too. Sections 2–8 describe the **alternative**: LeRobot's own async-inference client/server
+> (LeRobot 0.4.4, gRPC). It is kept for reference and was not used to run a task.
 
 ## How it fits together
 
@@ -42,7 +43,7 @@ chmod 600 ~/.ssh/authorized_keys
 Back on the laptop, give the server a short name in `~/.ssh/config`:
 
 ```
-Host gpu
+Host so101-gpu
     HostName <server-ip>
     User <server-user>
     IdentityFile ~/.ssh/so101_gpu
@@ -51,14 +52,14 @@ Host gpu
     ServerAliveCountMax 30
 ```
 
-Test it with `ssh gpu 'nvidia-smi'`. Never share or commit the private key (`~/.ssh/so101_gpu`).
+Test it with `ssh so101-gpu 'nvidia-smi'`. Never share or commit the private key (`~/.ssh/so101_gpu`).
 
 ---
 
 ## 2. Server environment (once)
 
 ```bash
-ssh gpu
+ssh so101-gpu
 curl -LsSf https://astral.sh/uv/install.sh | sh && source ~/.bashrc
 mkdir -p ~/so101_inference && cd ~/so101_inference
 uv venv .venv --python 3.10 && source .venv/bin/activate
@@ -105,7 +106,7 @@ From its `config.json`:
 ## 5. Start the policy server (server, terminal A)
 
 ```bash
-ssh gpu
+ssh so101-gpu
 cd ~/so101_inference && source .venv/bin/activate
 python -m lerobot.async_inference.policy_server --host=127.0.0.1 --port=8082
 ```

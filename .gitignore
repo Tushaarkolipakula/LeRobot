@@ -19,3 +19,4 @@ offset_samples/
 manual_control/autopilot.before*.json
 manual_control/control_panel.before*.py
 manual_control/index.before*.html
+manual_control/train_state.json

@@ -508,6 +508,10 @@ class Controller:
             self.hold_all()  # key released -> stop right here
 
         goals = {}
+        ap = self.autopilot
+        # the policy was trained on demos moved by hand (often 40-70 deg/s): replaying them at the jog speed
+        # (25 deg/s) makes the arm lag far behind what the model expects, so the autopilot has its own cap
+        speed = max(self.speed, ap.speed) if ap and ap.running and ap.mode == "live" else self.speed
         for j in JOINTS:
             if not self.torque[j]:
                 self.cmd[j] = self.target[j] = self.present[j]
@@ -516,7 +520,8 @@ class Controller:
                 pass
             elif jog_active and self.jog[j]:
                 self.target[j] = self.clamp(j, self.cmd[j] + self.jog[j] * self.speed * dt)
-            step = self.speed * dt
+            # the gripper opened/closed at up to ~100 %/s in the demos: a slow gripper opens too late to grasp
+            step = (max(speed, AP_GRIP_SPEED) if j == "gripper" and speed != self.speed else speed) * dt
             new = self.cmd[j] + max(-step, min(step, self.target[j] - self.cmd[j]))
             # never let the command run away from a blocked joint
             if abs(new - self.present[j]) > MAX_FOLLOW_ERR and abs(new - self.present[j]) > abs(self.cmd[j] - self.present[j]):
@@ -676,12 +681,45 @@ class Camera:
             self.users -= 1
 
 
+WRIST_CAM_HINT = "USB2.0_CAM1"  # name of the small camera on the gripper; any other USB camera is the 'front' view
+
+
+def detect_cameras():
+    """{name: /dev/videoN} for the cameras attached to WSL. Each USB camera makes two nodes (picture + metadata):
+    only index 0 is the picture. The gripper camera is 'wrist'; the next one is 'front' (whole-table view), like
+    LIBERO's wrist + agent-view cameras."""
+    found = []
+    for d in sorted(Path("/sys/class/video4linux").glob("video*"), key=lambda p: int(p.name[5:] or 0)):
+        try:
+            if (d / "index").read_text().strip() != "0":
+                continue
+            found.append((d.name, (d / "name").read_text().strip()))
+        except OSError:
+            continue
+    cams, others = {}, []
+    for dev, name in found:
+        if WRIST_CAM_HINT in name and "wrist" not in cams:
+            cams["wrist"] = f"/dev/{dev}"
+        else:
+            others.append(f"/dev/{dev}")
+    if "wrist" not in cams and others:  # unknown model of gripper camera: the first one
+        cams["wrist"] = others.pop(0)
+    for i, dev in enumerate(others):
+        cams["front" if i == 0 else f"cam{i + 1}"] = dev
+    return cams
+
+
 # --------------------------------------------------------------------------- autopilot (AI policy)
 # Mean joint values at the first frame of the 50 box->tray demos, in the calibration they were
 # recorded with. "Measure offsets" compares them with our arm placed in the same start pose.
 DEMO_START = {"shoulder_pan": 0.2, "shoulder_lift": -34.6, "elbow_flex": -17.3,
               "wrist_flex": 99.0, "wrist_roll": -89.2, "gripper": 5.2}
 POLICY_HZ = 30
+AP_SPEED = 50.0          # deg/s cap while the autopilot drives (demos: 90% of motion under 45 deg/s)
+AP_SPEED_MAX = 70.0
+AP_GRIP_SPEED = 100.0    # %/s gripper cap while the autopilot drives
+AP_GRIP_LEAD = 15         # open the gripper this many policy steps (0.5 s) earlier than planned
+AP_START_TOL = 6.0       # live run only starts within this many degrees of the demo start pose
 PARK_GRIPPER_WAIT = 3.0  # s Park waits for a gripper that cannot reach 'rest' (jammed) before turning off
 START_POSE = "record_start"  # saved pose every demo (and autopilot run) starts from
 
@@ -783,6 +821,8 @@ class Autopilot:
         self.exec_steps = int(cfg.get("exec_steps", 20))
         self.max_seconds = float(cfg.get("max_seconds", 60))
         self.max_jump = float(cfg.get("max_jump", 25))
+        self.speed = max(10.0, min(AP_SPEED_MAX, float(cfg.get("speed", AP_SPEED))))
+        self.grip_lead = max(0, min(30, int(cfg.get("grip_lead", AP_GRIP_LEAD))))
         self.running, self.mode = False, None
         self.status = {}
         self.fps, self.use_offsets, self.active_offsets = POLICY_HZ, True, dict(self.offsets)
@@ -791,12 +831,13 @@ class Autopilot:
     def _save(self):
         self.path.write_text(json.dumps({"task": self.task, "offsets": self.offsets, "measured": self.measured,
                                          "exec_steps": self.exec_steps, "max_seconds": self.max_seconds,
-                                         "max_jump": self.max_jump}, indent=2))
+                                         "max_jump": self.max_jump, "speed": self.speed, "grip_lead": self.grip_lead}, indent=2))
 
     def snapshot(self):
         return {"running": self.running, "mode": self.mode, "task": self.task, "offsets": self.offsets,
                 "measured": self.measured, "exec_steps": self.exec_steps, "max_seconds": self.max_seconds,
-                "max_jump": self.max_jump, "status": self.status}
+                "max_jump": self.max_jump, "speed": self.speed, "speed_max": AP_SPEED_MAX, "grip_lead": self.grip_lead,
+                "start_off": self.start_offset(), "start_tol": AP_START_TOL, "status": self.status}
 
     def _get(self, path, timeout=2):
         import urllib.request
@@ -844,8 +885,19 @@ class Autopilot:
             self.exec_steps = max(5, min(50, int(body["exec_steps"])))
         if "max_seconds" in body:
             self.max_seconds = max(5.0, min(300.0, float(body["max_seconds"])))
+        if "speed" in body:
+            self.speed = max(10.0, min(AP_SPEED_MAX, float(body["speed"])))
+        if "grip_lead" in body:
+            self.grip_lead = max(0, min(30, int(body["grip_lead"])))
         self._save()
         self.ctl.event("Autopilot settings saved")
+
+    def start_offset(self):
+        """Largest body-joint distance (deg) from the saved demo start pose, or None."""
+        pose = self.ctl.poses.get(START_POSE)
+        if pose is None or not self.ctl.connected:
+            return None
+        return round(max(abs(self.ctl.present[j] - pose[j]) for j in JOINTS if j not in ("wrist_roll", "gripper")), 1)
 
     def measure(self):
         with self.ctl.lock:
@@ -864,14 +916,17 @@ class Autopilot:
     def start(self, mode):
         if mode not in ("dry", "live"):
             raise RuntimeError("mode must be dry or live")
-        cam = self.cams.get("wrist") or next(iter(self.cams.values()), None)
-        if cam is None:
-            raise RuntimeError("The autopilot needs the wrist camera")
         info = self.server_info()
         if not info["ok"]:
             raise RuntimeError(info["error"])
         if not info.get("loaded"):
             raise RuntimeError(info.get("error") or f"Policy server is still loading '{info.get('loading')}'")
+        need = info.get("cameras") or ["wrist"]  # cameras the loaded model was trained with
+        missing = [n for n in need if n not in self.cams]
+        if missing:
+            raise RuntimeError(f"Model '{info['loaded']}' was trained with camera(s) {', '.join(need)}, "
+                               f"but {', '.join(missing)} is not connected (usbipd attach, then restart the panel)")
+        cam = {n: self.cams[n] for n in need}
         self.fps = float(info.get("fps", POLICY_HZ))
         self.use_offsets = info.get("calibration", "ours") == "offsets"
         self.active_offsets = dict(self.offsets) if self.use_offsets else {j: 0.0 for j in JOINTS}
@@ -884,6 +939,10 @@ class Autopilot:
             if mode == "live":
                 if self.use_offsets and not self.measured:
                     raise RuntimeError("Measure or enter the calibration offsets first")
+                off = self.start_offset()
+                if not self.use_offsets and off is not None and off > AP_START_TOL:
+                    raise RuntimeError(f"The arm is {off:.0f}° away from the start pose every demo began at. "
+                                       "Press 'Go to start pose' first (the model only knows that view).")
                 self.ctl.parking, self.ctl.play = False, None
                 if not all(self.ctl.torque.values()):
                     self.ctl.set_torque("all", True)  # holds where it is: no jump
@@ -899,9 +958,10 @@ class Autopilot:
             self.running = False
             self.ctl.event(f"Autopilot stopped: {reason}", "warn")
 
-    def _infer(self, jpeg, state):
+    def _infer(self, jpegs, state):
         import base64, urllib.request
-        body = json.dumps({"state": state, "image_jpeg_b64": base64.b64encode(jpeg).decode(), "task": self.task}).encode()
+        body = json.dumps({"state": state, "images_jpeg_b64": {n: base64.b64encode(j).decode() for n, j in jpegs.items()},
+                           "task": self.task}).encode()
         req = urllib.request.Request(self.url + "/act", body, {"Content-Type": "application/json"})
         with urllib.request.urlopen(req, timeout=10) as r:
             out = json.loads(r.read())
@@ -909,9 +969,10 @@ class Autopilot:
             raise RuntimeError(out["error"])
         return out
 
-    def _run(self, cam):
+    def _run(self, cams):
         ctl = self.ctl
-        cam.open()
+        for c in cams.values():
+            c.open()
         t0 = time.monotonic()
         try:
             while self.running:
@@ -920,16 +981,22 @@ class Autopilot:
                     self._stop_and_hold(f"time limit of {self.max_seconds:.0f} s reached")
                     break
                 wait = time.monotonic()
-                while cam.frame is None and self.running and time.monotonic() - wait < 5:
+                while any(c.frame is None for c in cams.values()) and self.running and time.monotonic() - wait < 5:
                     time.sleep(0.05)
-                if cam.frame is None:
-                    raise RuntimeError("no camera image")
+                dead = [n for n, c in cams.items() if c.frame is None]
+                if dead:
+                    raise RuntimeError(f"no image from camera {', '.join(dead)}")
                 with ctl.lock:
                     present = dict(ctl.present)
-                    frame = cam.frame
+                    frame = {n: c.frame for n, c in cams.items()}
                 off = self.active_offsets
                 out = self._infer(frame, [present[j] + off[j] for j in JOINTS])
                 acts = [{j: a[i] - off[j] for i, j in enumerate(JOINTS)} for a in out["actions"]]
+                # gripper: open early (the motor needs time to open; a late opening hits the object),
+                # close on time: take the more open of 'now' and 'grip_lead steps later' in the plan
+                raw_g = [a["gripper"] for a in acts]
+                for k, a in enumerate(acts):
+                    a["gripper"] = max(raw_g[k], raw_g[min(k + self.grip_lead, len(raw_g) - 1)])
                 k_ahead = min(len(acts), self.exec_steps) - 1
                 first = {j: round(acts[0][j] - present[j], 1) for j in JOINTS}
                 jump = max(abs(first[j]) for j in JOINTS if j != "gripper")
@@ -960,7 +1027,8 @@ class Autopilot:
         except Exception as e:  # noqa: BLE001
             self._stop_and_hold(f"error: {e}")
         finally:
-            cam.close()
+            for c in cams.values():
+                c.close()
             self.running = False
             self.status["phase"] = "stopped"
 
@@ -995,7 +1063,7 @@ class DemoRecorder:
         if self.root.exists():
             for d in sorted(p for p in self.root.iterdir() if p.is_dir()):
                 eps = sorted(d.glob("episode_*/episode.json"))
-                tasks, secs = {}, 0.0
+                tasks, secs, cams = {}, 0.0, {}
                 for e in eps:
                     try:
                         m = json.loads(e.read_text())
@@ -1003,7 +1071,9 @@ class DemoRecorder:
                         continue
                     tasks[m["task"]] = tasks.get(m["task"], 0) + 1
                     secs += m["n_frames"] / m["fps"]
-                out[d.name] = {"episodes": len(eps), "tasks": tasks, "minutes": round(secs / 60, 1)}
+                    c = " + ".join(m.get("cameras") or ["wrist"])
+                    cams[c] = cams.get(c, 0) + 1
+                out[d.name] = {"episodes": len(eps), "tasks": tasks, "minutes": round(secs / 60, 1), "cameras": cams}
         return out
 
     def snapshot(self):
@@ -1011,7 +1081,7 @@ class DemoRecorder:
         return {"recording": None if e is None else {
                     "dataset": e["dataset"], "task": e["task"], "episode": e["index"],
                     "seconds": round(time.monotonic() - e["t0"], 1), "frames": len(e["frames"]),
-                    "images": e["n_img"]},
+                    "images": e["n_img"], "images_per_camera": e["n_imgs"]},
                 "datasets": self._datasets()}
 
     def start(self, dataset, task, limp=False):
@@ -1021,9 +1091,9 @@ class DemoRecorder:
             raise RuntimeError("Dataset name: lowercase letters, digits and _ only (e.g. box_tray)")
         if len(task) < 4:
             raise RuntimeError("Type the task sentence, e.g. 'put the box in the pink tray'")
-        cam = self.cams.get("wrist") or next(iter(self.cams.values()), None)
-        if cam is None:
+        if "wrist" not in self.cams:
             raise RuntimeError("Recording needs the wrist camera")
+        cams = dict(self.cams)  # wrist + front (+ any other): all recorded, like LIBERO's two views
         with self.ctl.lock:
             self.ctl._need_conn()
             if self.ep is not None:
@@ -1042,28 +1112,33 @@ class DemoRecorder:
             tmp = d / f"episode_{index:06d}.partial"
             tmp.mkdir()
             self.ep = {"dataset": dataset, "task": task, "index": index, "dir": tmp, "frames": [], "n_img": 0,
-                       "t0": time.monotonic(), "stop": threading.Event(), "cam": cam}
-        cam.open()
+                       "n_imgs": {n: 0 for n in cams}, "t0": time.monotonic(), "stop": threading.Event(), "cams": cams}
+        for c in cams.values():
+            c.open()
         threading.Thread(target=self._run, daemon=True).start()
         self.ctl.event(f"REC demo {dataset} #{index}: '{task}'", "warn")
 
     def _run(self):
         e, ctl = self.ep, self.ctl
-        last_img, img_name, tick = None, None, time.monotonic()
+        last, names, tick = {}, {}, time.monotonic()
         while not e["stop"].is_set():
             if time.monotonic() - e["t0"] > DEMO_MAX_S:
                 ctl.event(f"Demo reached {DEMO_MAX_S} s: stopped recording (press Save or Discard)", "warn")
                 break
-            frame = e["cam"].frame
-            if frame is not None:
-                if frame is not last_img:
-                    img_name = f"{e['n_img']:06d}.jpg"
-                    (e["dir"] / img_name).write_bytes(frame)
-                    e["n_img"] += 1
-                    last_img = frame
+            for cn, cam in e["cams"].items():
+                frame = cam.frame
+                if frame is not None and frame is not last.get(cn):
+                    k = e["n_imgs"][cn]
+                    names[cn] = f"{k:06d}.jpg" if cn == "wrist" else f"{cn}_{k:06d}.jpg"
+                    (e["dir"] / names[cn]).write_bytes(frame)
+                    e["n_imgs"][cn] = k + 1
+                    last[cn] = frame
+            e["n_img"] = e["n_imgs"]["wrist"]
+            if len(names) == len(e["cams"]):  # a frame only once every camera has sent a picture
                 with ctl.lock:
                     on = all(ctl.torque.values())
-                    e["frames"].append({"t": round(time.monotonic() - e["t0"], 4), "img": img_name,
+                    e["frames"].append({"t": round(time.monotonic() - e["t0"], 4), "img": names["wrist"],
+                                        "imgs": dict(names),
                                         "state": [round(ctl.present[j], 3) for j in JOINTS],
                                         "action": [round(ctl.cmd[j], 3) for j in JOINTS] if on else None})
             tick += 1 / DEMO_HZ
@@ -1079,15 +1154,18 @@ class DemoRecorder:
             if e.get("stopped"):
                 break
             time.sleep(0.02)
-        e["cam"].close()
+        for c in e["cams"].values():
+            c.close()
         self.ep = None
         return e
 
     def save(self):
         e = self._finish()
-        if e["n_img"] == 0:
+        dead = [n for n, k in e["n_imgs"].items() if k == 0]
+        if dead or not e["frames"]:
             shutil.rmtree(e["dir"], ignore_errors=True)
-            raise RuntimeError("No camera images were recorded: check the camera (is another program using it?)")
+            raise RuntimeError(f"No images from camera(s) {', '.join(dead) or '?'}: check them in the Camera card "
+                               "(attached with usbipd? another program using it?). Demo discarded.")
         if len(e["frames"]) < DEMO_HZ:
             shutil.rmtree(e["dir"], ignore_errors=True)
             raise RuntimeError("Demo shorter than 1 s: discarded")
@@ -1095,12 +1173,13 @@ class DemoRecorder:
         meta = {"task": e["task"], "dataset": e["dataset"], "fps": DEMO_HZ, "robot_type": "so_follower",
                 "calibration_id": self.robot_id, "calibration": json.loads(cal.read_text()) if cal.exists() else None,
                 "joints": JOINTS, "n_frames": len(e["frames"]), "n_images": e["n_img"],
+                "cameras": list(e["cams"]), "n_images_per_camera": e["n_imgs"],
                 "recorded_at": time.strftime("%Y-%m-%d %H:%M:%S"), "frames": e["frames"]}
         (e["dir"] / "episode.json").write_text(json.dumps(meta))
         final = e["dir"].with_name(e["dir"].name.replace(".partial", ""))
         e["dir"].rename(final)
         self.ctl.event(f"Saved demo {e['dataset']} #{e['index']} ({len(e['frames']) / DEMO_HZ:.1f} s, "
-                       f"{e['n_img']} camera images)")
+                       + ", ".join(f"{n} {k}" for n, k in e["n_imgs"].items()) + " images)")
 
     def discard(self):
         e = self._finish()
@@ -1108,9 +1187,106 @@ class DemoRecorder:
         self.ctl.event(f"Discarded demo {e['dataset']} #{e['index']}", "warn")
 
 
+# --------------------------------------------------------------------------- training on the GPU server
+class Trainer:
+    """'Send to GPU & train' from the page: runs train_on_server.sh (uploads the recordings, starts training in
+    tmux on the server, so the laptop may then be closed), then follows the server's logs every 30 s."""
+    STATE = HERE / "train_state.json"
+
+    def __init__(self, ctl, host):
+        self.ctl, self.host = ctl, host
+        self.remote = os.environ.get("SO101_REMOTE", "/mnt/disk2/tushaar/so101_system")
+        self.out, self.progress, self.error = deque(maxlen=14), "", ""
+        self.name, self.steps, self.datasets, self.state = None, 0, [], "idle"  # idle|uploading|training|done|failed
+        try:
+            st = json.loads(self.STATE.read_text())
+            self.name, self.steps, self.datasets, self.state = st["name"], st["steps"], st["datasets"], st["state"]
+            if self.state == "uploading":  # the panel was closed during the upload: unknown, look at the server
+                self.state = "training"
+            if self.state == "training":
+                threading.Thread(target=self._follow, daemon=True).start()
+        except (OSError, ValueError, KeyError):
+            pass
+
+    def _save(self):
+        self.STATE.write_text(json.dumps({"name": self.name, "steps": self.steps, "datasets": self.datasets,
+                                          "state": self.state}))
+
+    def snapshot(self):
+        return {"state": self.state, "name": self.name, "steps": self.steps, "datasets": self.datasets,
+                "out": list(self.out), "progress": self.progress, "error": self.error}
+
+    def start(self, name, datasets, steps):
+        import re, subprocess
+        name = str(name).strip()
+        if not re.fullmatch(r"[a-z0-9_]{1,30}", name):
+            raise RuntimeError("Model name: lowercase letters, digits and _ only (e.g. v2)")
+        datasets = [str(d) for d in datasets or []]
+        if not datasets or not all(re.fullmatch(r"[a-z0-9_]{1,40}", d) for d in datasets):
+            raise RuntimeError("Tick at least one dataset to train on")
+        steps = int(steps)
+        if not 1000 <= steps <= 100000:
+            raise RuntimeError("Steps: between 1000 and 100000 (20000 takes about 7.5 h)")
+        if self.state in ("uploading", "training"):
+            raise RuntimeError(f"'{self.name}' is still {self.state}: wait for it to finish")
+        self.name, self.steps, self.datasets, self.state = name, steps, datasets, "uploading"
+        self.out.clear(); self.progress = self.error = ""
+        self._save()
+        cmd = ["bash", str(HERE / "train_on_server.sh"), name, "--no-siddharth", "--only", ",".join(datasets)]
+        env = {**os.environ, "STEPS": str(steps), "SO101_SERVER": self.host, "SO101_REMOTE": self.remote}
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env,
+                                start_new_session=True)
+        self.ctl.event(f"Training '{name}' on {', '.join(datasets)}: uploading the demos to the GPU server…")
+        threading.Thread(target=self._upload, args=(proc,), daemon=True).start()
+
+    def _upload(self, proc):
+        for line in proc.stdout:
+            line = line.rstrip()
+            if line:
+                self.out.append(line[:200])
+        code = proc.wait()
+        if code == 0:
+            self.state = "training"
+            self.ctl.event(f"'{self.name}' is training on the GPU server (about {self.steps * 1.4 / 3600:.0f}-{self.steps * 2.1 / 3600:.0f} h). "
+                           "The laptop can be closed; the Autopilot is unavailable until it ends.", "warn")
+            self._save()
+            self._follow()
+        else:
+            self.state, self.error = "failed", (self.out[-1] if self.out else f"exit {code}")
+            self.ctl.event(f"Sending '{self.name}' to the GPU failed: {self.error}", "error")
+            self._save()
+
+    def _follow(self):
+        import subprocess
+        R, n = self.remote, self.name
+        cmd = (f"tail -n 1 {R}/logs/pipeline_{n}.log; echo @@; "
+               f"grep -ao '[0-9]*/{self.steps} \\[[^]]*\\]' {R}/logs/train_{n}.log 2>/dev/null | tail -n 1; echo @@; "
+               f"tail -c 3000 {R}/logs/console_{n}.log 2>/dev/null | tr '\\r' '\\n' | grep -a -E 'Error|Traceback|failed' | tail -n 1")
+        while self.state == "training":
+            try:
+                r = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", self.host, cmd],
+                                   capture_output=True, text=True, timeout=40)
+                last, prog, err = (r.stdout.split("@@") + ["", "", ""])[:3]
+                last, prog, err = last.strip(), prog.strip(), err.strip()
+                self.progress = (prog + "  ·  " if prog else "") + last[9:] if last else prog
+                if "DONE" in last:
+                    self.state = "done"
+                    self.ctl.event(f"Training '{n}' finished: the GPU server is loading it (about 2 min), then it shows in "
+                                   "the Autopilot card")
+                    self._save()
+                    return
+                if err and ("failed" in last or "Traceback" in err or "SystemExit" in err):
+                    self.state, self.error = "failed", err[:200]
+                    self.ctl.event(f"Training '{n}' failed on the server: {self.error}", "error")
+                    self._save()
+                    return
+            except Exception:  # noqa: BLE001  offline for a moment: try again later
+                pass
+            time.sleep(30)
+
+
 # --------------------------------------------------------------------------- web server
-def make_handler(ctl, cams, ap, rec):
-    page = (HERE / "index.html").read_bytes()
+def make_handler(ctl, cams, ap, rec, trainer):
 
     class H(BaseHTTPRequestHandler):
         def log_message(self, *a):
@@ -1129,13 +1305,14 @@ def make_handler(ctl, cams, ap, rec):
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.end_headers()
-                self.wfile.write(page)
+                self.wfile.write((HERE / "index.html").read_bytes())  # re-read: page edits need only a reload
             elif self.path == "/api/state":
                 ctl.touch()
                 s = ctl.state()
                 s["cams"] = {n: c.status for n, c in cams.items()}
                 s["autopilot"] = ap.snapshot()
                 s["demo"] = rec.snapshot()
+                s["train"] = trainer.snapshot()
                 self._json(s)
             elif self.path == "/api/ap/info":
                 self._json(ap.server_info())
@@ -1211,6 +1388,7 @@ def make_handler(ctl, cams, ap, rec):
                 "/api/demo/start": lambda: rec.start(body.get("dataset", ""), body.get("task", ""), bool(body.get("limp"))),
                 "/api/demo/save": lambda: rec.save(),
                 "/api/demo/discard": lambda: rec.discard(),
+                "/api/train/start": lambda: trainer.start(body.get("name"), body.get("datasets"), body.get("steps", 20000)),
             }
             fn = routes.get(self.path)
             if fn is None:
@@ -1234,7 +1412,7 @@ def main():
                          "devices on your network drive the arm: only do that on a network you trust.")
     ap.add_argument("--sim", action="store_true", help="simulate the arm (no hardware)")
     ap.add_argument("--camera", action="append", default=None, metavar="NAME=INDEX",
-                    help="e.g. --camera wrist=0 (repeatable). Default: wrist=0 if /dev/video0 exists")
+                    help="e.g. --camera wrist=/dev/video0 --camera front=/dev/video2. Default: found automatically")
     ap.add_argument("--no-camera", action="store_true", help="don't show any camera")
     ap.add_argument("--http-port", type=int, default=8765)
     ap.add_argument("--policy-url", default="http://127.0.0.1:8770",
@@ -1249,16 +1427,19 @@ def main():
     ctl = Controller(hw, HERE / ("poses_sim.json" if a.sim else "poses.json"))
     cams = {}
     if a.camera is None:
-        a.camera = [] if a.no_camera or not Path("/dev/video0").exists() else ["wrist=0"]
+        found = {} if a.no_camera else detect_cameras()
+        a.camera = [f"{n}={dev}" for n, dev in found.items()]
     for spec in a.camera:
         name, idx = spec.split("=")
         cams[name] = Camera(int(idx) if idx.isdigit() else idx)
+    print("  cameras: " + (", ".join(f"{n} = {c.index}" for n, c in cams.items()) or "none"))
     pilot = Autopilot(ctl, cams, a.policy_url, HERE / ("autopilot_sim.json" if a.sim else "autopilot.json"))
     if not a.no_tunnel:
         pilot.tunnel = Tunnel(ctl, a.policy_url, a.tunnel_host)
     ctl.autopilot = pilot
     recorder = DemoRecorder(ctl, cams, HERE.parent / ("recordings_sim" if a.sim else "recordings"), a.id)
-    srv = ThreadingHTTPServer((a.host, a.http_port), make_handler(ctl, cams, pilot, recorder))
+    trainer = Trainer(ctl, a.tunnel_host)
+    srv = ThreadingHTTPServer((a.host, a.http_port), make_handler(ctl, cams, pilot, recorder, trainer))
     srv.daemon_threads = True
     print(f"\n  SO-101 control panel {'(SIMULATION) ' if a.sim else ''}-> open http://localhost:{a.http_port}\n"
           f"  Ctrl+C quits (the arm keeps holding its pose; use Park in the page to lay it down)\n")

@@ -6,6 +6,8 @@
 #   bash train_on_server.sh v1 --no-siddharth                   # all your recordings only
 #   bash train_on_server.sh v1 --no-siddharth --only black_box  # only these dataset folders (comma-separated)
 #   STEPS=30000 bash train_on_server.sh v2
+# Cameras: every camera the selected demos were recorded with (wrist + front). Demos missing one are skipped,
+# so put two-camera demos in their own dataset folder (e.g. black_box2) and pick it with --only.
 #
 # Watch:  ssh so101-gpu "tail -f <SO101_HOME>/logs/pipeline_v1.log"
 # When it prints DONE, pick the model in the panel's Autopilot card and press Load.
@@ -43,18 +45,26 @@ fi
 python3 - "$REC" "$ONLY" "$SIDDHARTH" <<'P'
 import collections, glob, json, os, sys
 rec, only, sid = sys.argv[1], [d for d in sys.argv[2].split(",") if d], sys.argv[3] == "1"
-tasks = collections.Counter()
+tasks, cams_of = collections.Counter(), {}
 for f in glob.glob(os.path.join(rec, "*", "episode_*", "episode.json")):
     if only and f.split(os.sep)[-3] not in only:
         continue
-    tasks[json.load(open(f))["task"]] += 1
-if sid:
-    tasks["put the box in the pink tray  (Siddharth's demos)"] += 50
+    m = json.load(open(f))
+    cams = tuple(m.get("cameras") or ["wrist"])
+    tasks[(m["task"], cams)] += 1
 if not tasks:
     sys.exit("No demos selected")
-print("Training on:")
-for t, c in tasks.most_common():
-    print(f"  {c:4d} demos  '{t}'")
+every = sorted({c for (_, cams) in tasks for c in cams}, key=lambda c: (c != "wrist", c != "front", c))
+print(f"Training on (cameras: {' + '.join(every)}):")
+for (t, cams), c in tasks.most_common():
+    note = "" if set(every) <= set(cams) else f"   <- SKIPPED: recorded with {' + '.join(cams)} only"
+    print(f"  {c:4d} demos  '{t}'{note}")
+if sid and every == ["wrist"]:
+    print("    50 demos  'put the box in the pink tray'  (Siddharth's)")
+elif sid:
+    print("  (Siddharth's 50 demos left out: they have only the wrist camera)")
+if all(not set(every) <= set(cams) for (_, cams) in tasks):
+    sys.exit("No demo has every camera")
 P
 
 if [ "$SIDDHARTH" = 1 ]; then

@@ -1,282 +1,215 @@
-# SO-101 arm: full laptop control without a leader arm
+<div align="center">
 
-This is a step-by-step guide plus the code for driving a **LeRobot SO-101 follower arm**
-from a laptop browser: all 6 joints, torque, strength, poses, teach & replay, and a live
-camera view, with keyboard or gamepad. **No leader arm needed.**
-It also covers connecting a remote **GPU server** that runs a pi0.5 policy.
+# 🦾 SO-101 Autopilot
 
-It starts from nothing: a Windows laptop and an assembled arm. Follow the steps in order.
+### Type a sentence. Press a button. The robot arm does the task.
 
-```
- Laptop (Windows 11)                                    Optional: GPU server
- ┌──────────────────────────────────────────────┐      ┌──────────────────────┐
- │ Browser  ── http://localhost:8765 ──┐        │      │ LeRobot policy server│
- │                                     ▼        │ SSH  │ pi0.5 weights        │
- │ WSL Ubuntu: control_panel.py ── USB ──► SO-101│◄────►│ (see docs/)          │
- │            (LeRobot 0.4.4)   └ USB ──► camera│      └──────────────────────┘
- └──────────────────────────────────────────────┘
-```
+**Teach a LeRobot SO-101 arm a new task by showing it 30–50 times,<br>train a pi0.5 vision-language-action model on a GPU, then watch it work on its own.<br>All from one browser tab. No leader arm.**
 
-> **Status.** The laptop control panel has been used on a real SO-101 (calibration, connect,
-> torque, keyboard driving, poses, Park). The pi0.5-on-GPU part is documented but **not yet
-> run end-to-end**: see [docs/GPU_SERVER.md](docs/GPU_SERVER.md).
+![LeRobot](https://img.shields.io/badge/LeRobot-0.4.4%20laptop%20·%200.7.0%20GPU-ffcc4d?style=for-the-badge&logo=huggingface&logoColor=black)
+![Model](https://img.shields.io/badge/policy-π0.5%20%2B%20LoRA-8a2be2?style=for-the-badge)
+![Platform](https://img.shields.io/badge/Windows%2011-WSL2%20Ubuntu-0078d4?style=for-the-badge&logo=windows)
+![No leader arm](https://img.shields.io/badge/leader%20arm-not%20needed-2ea44f?style=for-the-badge)
+
+<img src="docs/img/panel.png" alt="The SO-101 control panel: six joint cards, Autopilot, Record demos and Train on GPU" width="100%">
+
+<sub>The control panel (simulation mode). Every joint live at 50 Hz · Autopilot · demo recorder · one-click GPU training.</sub>
+
+</div>
 
 ---
 
-## Contents
-1. [What you need](#1-what-you-need)
-2. [Install WSL (Ubuntu) on Windows](#2-install-wsl-ubuntu-on-windows)
-3. [Give WSL the arm and camera over USB](#3-give-wsl-the-arm-and-camera-over-usb)
-4. [Install LeRobot 0.4.4](#4-install-lerobot-044)
-5. [Find the arm's port](#5-find-the-arms-port)
-6. [New kit only: set the motor IDs](#6-new-kit-only-set-the-motor-ids)
-7. [Calibration (lab arm: use the shared file)](#7-calibration)
-8. [Check the arm without moving it](#8-check-the-arm-without-moving-it)
-9. [Run the control panel](#9-run-the-control-panel)
-10. [Using the panel](#10-using-the-panel)
-11. [Safety built in](#11-safety-built-in)
-12. [Autopilot: type a task, the arm does it](#12-autopilot-type-a-task-the-arm-does-it)
-13. [Repository layout](#13-repository-layout)
+## ✨ What you get
 
-Problems? See **[docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md)**.
+| | |
+|---|---|
+| 🎮 **Drive the arm from a browser** | All 6 joints with keys, gamepad, sliders or saved poses. Torque on/off per motor, strength limits, Park, a big STOP. |
+| 🎥 **Two cameras, like LIBERO** | A **wrist** camera for grasping detail and a **front** camera that sees the whole table. Both are recorded and both feed the model. |
+| ✋ **Record demos by hand** | The arm goes limp, you guide it through the task, press Save. 30 fps joints + images, in LeRobot format. |
+| 🚀 **Train on a GPU in one click** | *Send to GPU & train* uploads your demos and fine-tunes **π0.5** (LoRA) on a remote server. Close the laptop and come back to a new model. |
+| 🤖 **Autopilot** | Pick the model, type `pick up the black box`, press Start. The model sees the cameras and moves the arm, under the panel's safety layer. |
+| 🛡️ **Safety first** | Joint limits, speed cap, stall and overload guards, dead-man stop, max-jump check, time limit. Space stops everything. |
+
+```mermaid
+flowchart LR
+    A["✋ Record demos<br/>arm limp, guide by hand"] --> B["⇪ Send to GPU<br/>one button"]
+    B --> C["🧠 Fine-tune π0.5<br/>LoRA, ~8–12 h"]
+    C --> D["🤖 Autopilot<br/>type the task, press Start"]
+    D -.->|misses? record more demos| A
+```
+
+> **It works on a real arm.** Our arm picks up a box and drops it in a tray with a model trained on
+> 70 hand-guided demos. Read [What we learned](#-what-we-learned-the-hard-way) before your first run: it saves hours.
 
 ---
 
-## 1. What you need
+## 🗺️ How it fits together
+
+```mermaid
+flowchart LR
+    subgraph LAPTOP["💻 Windows laptop"]
+        BR["🌐 Browser<br/>localhost:8765"]
+        subgraph WSL["🐧 WSL2 Ubuntu · LeRobot 0.4.4"]
+            CP["control_panel.py<br/>50 Hz safety loop · recorder · Autopilot"]
+        end
+    end
+    ARM["🦾 SO-101 arm"]
+    W["📷 wrist cam"]
+    F["📷 front cam"]
+    subgraph GPU["🖥️ GPU server · LeRobot 0.7.0"]
+        PS["policy_server.py<br/>π0.5, port 8770"]
+        TR["so101_train.py<br/>dataset → LoRA → registry"]
+    end
+    BR <--> CP
+    CP <-->|USB via usbipd| ARM
+    W -->|USB| CP
+    F -->|USB| CP
+    CP <==>|SSH tunnel, opened by the panel| PS
+    CP -->|rsync demos| TR
+    TR -->|new model| PS
+```
+
+The laptop does everything that touches the robot. The GPU server only thinks: it gets the camera
+pictures and joint angles, and sends back the next ~1.7 s of motion. The panel opens the SSH tunnel to it by itself.
+
+---
+
+## 🧭 Contents
+
+| Part | What | Time |
+|---|---|---|
+| **[A. Set up the laptop](#a-set-up-the-laptop)** | WSL, USB, LeRobot, calibration, health check | ~30 min, once |
+| **[B. Drive the arm](#b-drive-the-arm-with-the-panel)** | the control panel, keys, poses, safety | 10 min |
+| **[C. Set up the GPU server](#c-set-up-the-gpu-server)** | SSH key, one setup script | ~1 h, once |
+| **[D. Teach a task](#d-teach-it-a-task-record-demos)** | record 30–50 demos | ~30 min per task |
+| **[E. Train](#e-train-a-model)** | one button, then wait | 8–12 h, unattended |
+| **[F. Autopilot](#f-autopilot)** | type the task, press Start | 1 min |
+| [What we learned](#-what-we-learned-the-hard-way) · [Troubleshooting](docs/TROUBLESHOOTING.md) · [Repo layout](#-repository-layout) | | |
+
+---
+
+## A. Set up the laptop
+
+<details open>
+<summary><b>What you need</b></summary>
 
 **Hardware**
-- An assembled **SO-101 follower arm** with its Feetech STS3215 motors and controller board.
-  Assembly guide: <https://huggingface.co/docs/lerobot/so101>
-- The arm's **power supply** (about 12 V) and a **USB data cable** to the laptop.
-- Optional: a **USB camera**, for example a wrist camera. It may come with a black protective
-  cover: **remove it** before use.
-- Optional: a **gamepad** (Xbox-style) for game-like control.
+- An assembled **SO-101 follower arm** (Feetech STS3215 motors) with its **12 V power supply** and a **USB data cable**.
+  Assembly: <https://huggingface.co/docs/lerobot/so101>
+- A small **wrist camera** on the gripper (remove its black cover!) and a **USB webcam** for the front view.
+- Optional: an Xbox-style **gamepad**.
 
-**Software**
-- Windows 10/11 with **WSL 2**. Everything robot-related runs inside Ubuntu (WSL).
-  Native Ubuntu works too: skip steps 2 and 3.
-- A web browser (Chrome or Edge recommended for gamepad support).
+**Software:** Windows 10/11 with **WSL 2** (native Ubuntu works too: skip A1 and A2), and Chrome or Edge.
 
-> **Safety first, every session:** clear space around the arm, keep a hand near the power
-> switch, and start slow. Unplugging the power is always the hard stop.
+> ⚠️ **Every session:** clear space around the arm, keep a hand near the power switch, start slow.
+> Pulling the 12 V plug is always the hard stop.
 
----
+</details>
 
-## 2. Install WSL (Ubuntu) on Windows
+### A1. Install WSL (Ubuntu)
 
 In **PowerShell as Administrator**:
-
 ```powershell
 wsl --install -d Ubuntu
 ```
+Reboot if asked, open **Ubuntu** from the Start menu, create a user. *"In Ubuntu"* below means in that terminal.
 
-Reboot if asked, open **Ubuntu** from the Start menu, and create a Linux username and password.
-From now on, **"in Ubuntu"** means in that terminal.
-
----
-
-## 3. Give WSL the arm and camera over USB
+### A2. Give Ubuntu the arm and cameras over USB
 
 WSL can't see USB devices until you share them with **usbipd-win**.
 
-1. Install usbipd-win (PowerShell as Administrator):
-   ```powershell
-   winget install --interactive --exact dorssel.usbipd-win
-   ```
-2. Plug in the arm's USB cable (and the camera), then list devices:
-   ```powershell
-   usbipd list
-   ```
-   The arm board shows up as something like `USB-Enhanced-SERIAL CH343 (COM3)`, and a camera
-   as `USB2.0_CAM1` or similar. Note each device's **BUSID** (for example `1-1`).
-3. Share each one (once per device, as Administrator), then attach it to WSL:
-   ```powershell
-   usbipd bind --busid 1-1
-   usbipd attach --wsl --auto-attach --busid 1-1
-   ```
-   Keep the `--auto-attach` window open: it re-attaches the device if you unplug and
-   replug it. Use a second window for the camera's BUSID.
-
-Check in Ubuntu:
-```bash
-ls /dev/ttyACM* /dev/video*
+```powershell
+winget install --interactive --exact dorssel.usbipd-win     # once, as Administrator
+usbipd list                                                 # find the BUSIDs
 ```
-You should see `/dev/ttyACM0` (the arm) and `/dev/video0` (the camera).
+| Device | Looks like | Ours |
+|---|---|---|
+| 🦾 arm controller | `USB-Enhanced-SERIAL CH343 (COM3)` | `1-1` |
+| 📷 wrist camera | `USB2.0_CAM1` | `1-2` |
+| 📷 front camera | e.g. `Lenovo FHD Webcam` | `1-3` |
 
----
+Share each one **once** (Administrator), then attach it **every session** (normal PowerShell, with an Ubuntu window open):
+```powershell
+usbipd bind --busid 1-1            # once per device: also 1-2, 1-3
+usbipd attach --wsl --busid 1-1    # every session: also 1-2, 1-3
+```
+Check in Ubuntu: `ls /dev/ttyACM* /dev/video*` shows `/dev/ttyACM0` (arm) and `/dev/video0`, `/dev/video2` (cameras).
 
-## 4. Install LeRobot 0.4.4
+> 💡 *"There is no WSL 2 distribution running"* means no Ubuntu window is open: open one and attach again.
+
+### A3. Install LeRobot 0.4.4
 
 In Ubuntu:
-
 ```bash
-# uv: a fast Python package/venv manager
-curl -LsSf https://astral.sh/uv/install.sh | sh
-source ~/.bashrc
-
-# a folder and virtual environment for the robot
-mkdir -p ~/so101_control && cd ~/so101_control
-uv venv .venv --python 3.10
-source .venv/bin/activate
-uv pip install "lerobot[feetech]==0.4.4"
-
-# let your user open the arm's serial port (log out of Ubuntu and back in afterwards)
-sudo usermod -aG dialout,video $USER
-
-# get this repository (all later steps use it)
 cd ~ && git clone https://github.com/Tushaarkolipakula/LeRobot.git so101-guide
+bash ~/so101-guide/scripts/setup_wsl.sh
 ```
+<details>
+<summary>What the script does (or do it by hand)</summary>
 
-Use **LeRobot 0.4.4** everywhere, including the GPU server later. Other versions changed
-names and file formats.
+```bash
+curl -LsSf https://astral.sh/uv/install.sh | sh && source ~/.bashrc     # uv: fast venv manager
+mkdir -p ~/so101_control && cd ~/so101_control
+uv venv .venv --python 3.10 && source .venv/bin/activate
+uv pip install "lerobot[feetech]==0.4.4"
+sudo usermod -aG dialout,video $USER      # serial port + cameras; then close and reopen Ubuntu
+```
+The laptop uses **LeRobot 0.4.4**; the GPU server uses **0.7.0** (newer π0.5 code). They only talk through
+the panel's own HTTP API, so the versions don't clash.
+</details>
 
-Or, after cloning, run the helper script, which does the same: `bash ~/so101-guide/scripts/setup_wsl.sh`.
+Find the arm's port: `source ~/so101_control/.venv/bin/activate && lerobot-find-port` (unplug the USB when asked). Usually **`/dev/ttyACM0`**.
+*Permission denied?* You haven't reopened Ubuntu since `usermod`; quick fix: `sudo chmod 666 /dev/ttyACM0`.
+
+**Brand-new kit only:** write the motor IDs once: `lerobot-setup-motors --robot.type=so101_follower --robot.port=/dev/ttyACM0`.
+
+### A4. Calibration
+
+Calibration tells LeRobot where each joint's middle and ends are. It lives in a file **and** in the motors'
+memory, so every laptop driving the same arm must use the **same** file.
+
+- **Our lab arm:** install the shared file, never recalibrate:
+  ```bash
+  bash ~/so101-guide/scripts/install_calibration.sh
+  ```
+  Use the ID **`tushaar_so101_follower`** (the panel's default). If a LeRobot tool asks
+  *"Press ENTER to use provided calibration file … or type 'c'"*: press **Enter**, never `c`.
+- **Your own arm:** calibrate it and use your own ID everywhere (`--id <your_arm_id>`):
+  ```bash
+  lerobot-calibrate --robot.type=so101_follower --robot.port=/dev/ttyACM0 --robot.id=<your_arm_id>
+  ```
+  Middle of the range → Enter, then every joint through its full range → Enter.
+
+### A5. Health check (the arm never moves)
+
+```bash
+cd ~/so101-guide && ~/so101_control/.venv/bin/python scripts/probe_arm.py --port /dev/ttyACM0 --id tushaar_so101_follower
+```
+Expect `calibrated: True`, six joint angles, room-temperature motors and ~12 V each.
+*Missing motor IDs 1–4?* The 12 V power is off.
 
 ---
 
-## 5. Find the arm's port
+## B. Drive the arm with the panel
 
+**Try it with no arm first:**
 ```bash
-cd ~/so101_control && source .venv/bin/activate
-lerobot-find-port
+cd ~/so101-guide/manual_control && ~/so101_control/.venv/bin/python control_panel.py --sim
 ```
-When asked, unplug the arm's USB cable and press Enter. It prints the port, usually
-**`/dev/ttyACM0`**. Plug it back in.
+Open **<http://localhost:8765>** in Windows. Ctrl+C stops it.
 
-If you get `Permission denied` on the port, you haven't logged out and back in since the
-`usermod` above. As a quick fix for this session: `sudo chmod 666 /dev/ttyACM0`.
-
----
-
-## 6. New kit only: set the motor IDs
-
-**Skip this for the lab arm**: its motors are already set up.
-Skip it too if the motors were already set up (for example, a pre-assembled arm).
-For a brand-new kit, each motor needs its ID (1 to 6) written once, connecting one motor at a time
-as the tool asks:
-
+**The real arm:**
 ```bash
-lerobot-setup-motors --robot.type=so101_follower --robot.port=/dev/ttyACM0
+cd ~/so101-guide/manual_control && ~/so101_control/.venv/bin/python control_panel.py
 ```
-Details: <https://huggingface.co/docs/lerobot/so101>
+It finds the cameras itself (`cameras: wrist = /dev/video0, front = /dev/video2`) and opens the tunnel to the
+GPU server if you have one (part C). Then:
 
----
-
-## 7. Calibration
-
-Calibration tells LeRobot where the middle and the two ends of each joint's range are. The numbers are
-stored in two places: a file on the laptop, and the motors' own memory. Every laptop that drives
-the same arm must use the **same** file, or each laptop overwrites the motors with its own numbers,
-and poses or recordings from one laptop won't line up on another.
-
-### 7A. Using our lab arm: install the shared calibration (do NOT recalibrate)
-
-This repository ships the lab arm's calibration:
-[calibration/tushaar_so101_follower.json](calibration/tushaar_so101_follower.json).
-Install it with:
-
-```bash
-bash ~/so101-guide/scripts/install_calibration.sh
-```
-
-It copies the file to `~/.cache/huggingface/lerobot/calibration/robots/so_follower/tushaar_so101_follower.json`.
-If a *different* file is already there, it stops. Re-run with `--force` to replace it: the old one is backed up.
-
-Then use the ID **`tushaar_so101_follower`** in every command (`--id` / `--robot.id`).
-
-- **Do not run `lerobot-calibrate` on the lab arm.** If some LeRobot tool asks
-  *"Press ENTER to use provided calibration file … or type 'c'"*, just press **Enter**.
-  Never type `c`: that starts a new calibration and changes the values.
-- If the arm really must be recalibrated (a motor replaced, a joint reassembled), do it once, then
-  commit the new file to `calibration/` so everyone gets it.
-
-### 7B. Your own (different) arm: calibrate it yourself
-
-Skip this for the lab arm. Choose an ID for your arm and reuse it everywhere instead of
-`tushaar_so101_follower`:
-
-```bash
-lerobot-calibrate --robot.type=so101_follower --robot.port=/dev/ttyACM0 --robot.id=<your_arm_id>
-```
-1. Move the arm by hand to the **middle** of its range and press Enter.
-2. Move **every joint through its full range** (not the wrist roll) and press Enter.
-
-The result is saved to `~/.cache/huggingface/lerobot/calibration/robots/so_follower/<your_arm_id>.json`.
-Every arm's numbers differ, so never use the lab arm's file for a different arm.
-
----
-
-## 8. Check the arm without moving it
-
-Run the **read-only** probe. It writes nothing and never turns torque on.
-
-```bash
-cd ~/so101-guide
-~/so101_control/.venv/bin/python scripts/probe_arm.py --port /dev/ttyACM0 --id tushaar_so101_follower
-```
-With the shared calibration installed, `calibrated: True` means the motors hold exactly the
-lab file's values.
-
-Expected: `calibrated: True`, six joint positions in degrees, temperatures around room
-temperature, and about 12 V on every motor. To see the camera formats:
-`python3 scripts/list_camera_formats.py`
-
----
-
-## 9. Run the control panel
-
-**First, practise in simulation.** This needs no arm at all:
-
-```bash
-cd ~/so101-guide/manual_control
-~/so101_control/.venv/bin/python control_panel.py --sim
-```
-Open **<http://localhost:8765>** in your Windows browser. (WSL forwards `localhost`.)
-Press Ctrl+C in Ubuntu to stop.
-
-**Then, the real arm:**
-1. Let the arm rest in a folded, stable pose. Remove the camera cover. Clear the area.
-2. Start the panel. Its defaults are `/dev/ttyACM0` and the lab arm's ID, so for the lab arm no options are needed.
-   For your own arm, add `--id <your_arm_id>`.
-   ```bash
-   cd ~/so101-guide/manual_control
-   ~/so101_control/.venv/bin/python control_panel.py
-   ```
-   The camera is picked up automatically if `/dev/video0` exists. Otherwise use
-   `--camera wrist=1`, or `--no-camera`.
-3. Open <http://localhost:8765> and click **Connect**. The arm does **not** move, and its
-   current pose is saved as **rest** (used by Park).
-4. Move the arm gently by hand: the green **Actual** markers should follow.
-5. Set **Speed** to about 15°/s and click **Hold all**. The arm should simply hold still.
-6. Click an empty part of the page and drive with the keys. If a joint moves the wrong way,
-   tick **invert** on its card.
-7. When you're done, click **Park**. Then Disconnect, then Ctrl+C.
-
----
-
-## 10. Using the panel
-
-The arm is always in one of two states:
-- **Limp** (motors off): floppy, you can move it by hand.
-- **Holding** (motors on): it holds its position and follows your commands.
-
-| Control | What it does |
-|---|---|
-| **Connect / Disconnect** | Opens or closes the USB link. Never moves the arm. Disconnecting leaves the motors as they are. |
-| **Hold all** | All motors on, **in place**. Nothing jumps. |
-| **Go limp** | All motors off. **The arm drops**: only use it with a hand under the arm. |
-| **Park** | The normal way to finish: drives slowly to the saved `rest` pose, then goes limp. |
-| **STOP** (Space / Esc / gamepad B) | Stops all motion and keeps holding, so nothing drops. Cancels Park and replay. |
-| **Speed** | Top speed for every joint, whatever is moving it (2–90°/s). |
-| **Actual** (green marker) | Where the joint really is (read 50×/s). |
-| **Goal** (blue slider, −/+) | Where you are sending it. The joint drives there at the set speed. |
-| **Strength** | The most force that motor may use. Lower it for a gentler arm. Gripper is capped at 50%. |
-| **Holding / Limp switch** | One motor on or off. Example: make only the wrist limp, pose it by hand. |
-| **Poses** | Save the current pose by name and go back to it later. A pose named `rest` is what Park uses. |
-| **Teach & replay** | **Record**, move the arm (by hand while limp, or with keys), **Stop & save**, then **Play** (loop, 0.5×–2×). |
-| **? Help** | All of the above, inside the panel. |
-
-**Keys and gamepad**
+1. Arm resting, area clear → **Connect**. Nothing moves; the current pose is saved as **rest**.
+2. Move a joint by hand: its green **Actual** marker follows.
+3. Speed ~15°/s → **Hold all**. The arm holds still, motors on.
+4. Click an empty part of the page and drive with the keys. Wrong direction? Tick **invert** on that card.
+5. Done → **Park** (drives to rest, then goes limp) → Disconnect → Ctrl+C.
 
 | Joint | Keys | Gamepad |
 |---|---|---|
@@ -287,78 +220,217 @@ The arm is always in one of two states:
 | Wrist roll | T / G | right stick ↔ |
 | Gripper | Y / H | RT open / LT close |
 | Faster | hold Shift | hold RB |
-| STOP | Space / Esc | B |
+| **STOP** | **Space / Esc** | **B** |
 
-Poses and motions are saved next to the panel as `poses.json` and `motions.json`.
+<details>
+<summary><b>Every button, explained</b></summary>
+
+The arm is either **Limp** (motors off, floppy) or **Holding** (motors on, follows your commands).
+
+| Control | What it does |
+|---|---|
+| **Connect / Disconnect** | Opens or closes the USB link. Never moves the arm. |
+| **Hold all** | All motors on, **in place**: nothing jumps. |
+| **Go limp** | All motors off. **The arm drops**: only with a hand under it. |
+| **Park** | Drives slowly to `rest`, then goes limp. The normal way to finish. |
+| **STOP** | Stops all motion and keeps holding. Also stops Park, replay and the Autopilot. |
+| **Speed** | Top speed for keys, sliders, poses and replay (2–90°/s). |
+| **Actual / Goal** | Green marker: where the joint is (read 50×/s). Blue slider: where you send it. |
+| **Strength** | Max force for that motor. The gripper is capped at 50%. |
+| **Poses** | Save the pose by name, go back to it later. `rest` is used by Park, `record_start` by demos and the Autopilot. |
+| **Teach & replay** | Record a motion, play it back (loop, 0.5×–2×). |
+| **? Help** | All of this, inside the panel. |
+
+</details>
+
+<details>
+<summary><b>🛡️ Safety built in</b> (enforced in Python, not just the browser)</summary>
+
+- **Limits:** every goal is clamped 2° inside the calibrated range.
+- **Speed cap:** joints ramp at the set speed, never jump. The Autopilot has its own cap (default 50°/s).
+- **Holding is always in place:** torque on = goal set to the current position first.
+- **Dead-man:** page closed or frozen for 1 s → the arm stops and holds.
+- **Blocked joint:** a goal can't run more than 25° ahead of the real position; >90% load for 1 s = stopped.
+- **Gripper:** 50% torque cap. Park still finishes if the gripper's overload protection has tripped.
+- **Autopilot:** refuses to start away from the start pose, stops on any instant jump over 25° and after the time limit.
+- **Temperature** warnings at 55 °C / 65 °C (smoothed: this bus sometimes reports bogus spikes).
+- **Ctrl+C** leaves the arm holding its pose instead of dropping it.
+
+Only one program can use the arm's port: close the panel before `lerobot-calibrate` or other LeRobot tools.
+</details>
 
 ---
 
-## 11. Safety built in
+## C. Set up the GPU server
 
-All of these are enforced in `control_panel.py`, not only in the browser:
+You need a Linux machine with an NVIDIA GPU (≥ 12 GB free for training, ~9 GB to run a model) that you can SSH into.
 
-- **Limits:** every goal is clamped 2° inside the calibrated range. (In degree mode, LeRobot 0.4.4 does
-  not clamp by itself.)
-- **Speed cap:** joints move at most at the set speed (default 25°/s, max 90°/s), never a jump.
-- **Holding is always in place:** turning torque on first sets each goal to the current position.
-- **Dead-man stop:** if the browser page closes or stops responding for 1 s, the arm stops and holds.
-- **Blocked joints:** a goal can't run more than 25° ahead of the real position.
-- **Stall guard:** a body joint pushing at more than 90% load for 1 s is stopped where it is.
-- **Gripper:** capped at 50% torque, with overload protection, so it can't crush things or burn out.
-- **Temperature:** a warning only, at 55 °C (warm) and 65 °C (hot). Readings are smoothed because this bus
-  sometimes reports false values (for example 39 → 71 → 39 °C). The motors keep their own firmware overheat cut-out.
-- **USB errors:** after 5 failed reads in a row the arm holds still. Control comes back by itself.
-- **Ctrl+C:** the arm keeps holding its pose instead of dropping. Use Park to lay it down.
+**1. SSH key from the laptop** (in Ubuntu):
+```bash
+ssh-keygen -t ed25519 -f ~/.ssh/so101_gpu -C "so101-laptop"
+cat ~/.ssh/so101_gpu.pub     # add this line to ~/.ssh/authorized_keys on the server
+```
+Then give the server the name the panel looks for, in `~/.ssh/config`:
+```
+Host so101-gpu
+    HostName <server-ip>
+    User <server-user>
+    IdentityFile ~/.ssh/so101_gpu
+    IdentitiesOnly yes
+```
+Test: `ssh so101-gpu nvidia-smi`. *(Another name? Start the panel with `--tunnel-host <name>` and set `SO101_SERVER=<name>`.)*
 
-Only one program can use the arm's port at a time. Close the panel before running
-`lerobot-calibrate`, `lerobot-teleoperate` or a policy client.
+**2. One setup script on the server** (LeRobot 0.7.0 env, the starting π0.5 model, the policy server in tmux):
+```bash
+git clone https://github.com/Tushaarkolipakula/LeRobot && cd LeRobot/policy_server
+SO101_HOME=/data/so101_system bash setup_server.sh
+```
+On the laptop, point the scripts at that folder: `export SO101_REMOTE=/data/so101_system` (add it to `~/.bashrc`).
 
----
+**3. Check:** restart the panel. The Autopilot card says **● ready · model …**.
 
-## 12. Autopilot: type a task, the arm does it
-
-The panel's **Autopilot** card runs a **pi0.5** policy on the GPU server. You type a sentence such as
-`put the box in the pink tray` and press Start, and the arm does the task from what the wrist camera sees.
-**Record demos** and `train_on_server.sh` teach it your own tasks:
-record 30–50 demos per task in the panel, run one command, then pick the new model in the card.
-
-Full guide: **[docs/AUTOPILOT.md](docs/AUTOPILOT.md)**. It covers running the box → tray model, measuring
-calibration offsets with the camera, recording, training, and troubleshooting.
-Low-level remote-GPU notes (SSH key, tunnel, GPU memory): [docs/GPU_SERVER.md](docs/GPU_SERVER.md).
+Details, GPU memory notes and the alternative LeRobot async-inference route: [docs/GPU_SERVER.md](docs/GPU_SERVER.md).
 
 ---
 
-## 13. Repository layout
+## D. Teach it a task: record demos
+
+> 🧠 **The idea:** π0.5 is a vision-language-action model. It already "knows" a lot about seeing and moving.
+> You show it **your** task on **your** arm 30–50 times, and it learns to copy you from what the cameras see.
+
+**Once: the start pose.** Every demo and every Autopilot run starts from the same pose, with the wrist camera
+looking at the work area. Put the arm there and press **Save as start pose** (Record demos card).
+
+<p align="center"><img src="docs/img/wrist_view.jpg" width="420" alt="Wrist camera view at the start pose: black box ahead, pink tray to the right"><br>
+<sub>What the wrist camera sees at our start pose. Set up the scene the same way for every demo and every run.</sub></p>
+
+**Each demo** (Record demos card):
+
+1. **Dataset:** a short name, e.g. `black_box2`. **Task:** the sentence, e.g. `pick up the black box`.
+   Use **exactly** the same sentence every time (pick it from the suggestions).
+2. **⤢ Go to start pose**, set up the objects, **hold the arm**.
+3. **● Start episode**: the arm goes limp. Do the task by hand, smoothly. Keep your hand **behind the wrist**, out of the cameras.
+4. **✓ Save** (or ✕ Discard). The log shows the images from each camera: `wrist 120, front 230 images`.
+5. Move the objects a little, repeat. **30–50 demos per task.**
+
+**Many tasks, one model:** put 5 objects on the table, give each its own sentence
+(`pick up the red cup`, `pick up the blue marker`, …), and record them **mixed** (task 1, 2, 3, … 1, 2, 3).
+Keep **all** objects on the table in every demo, so the model has to read your sentence to choose.
+
+<details>
+<summary>What gets saved</summary>
+
+`recordings/<dataset>/episode_000012/` holds `episode.json` (joints at 30 fps, actions, task, cameras, calibration)
+and the JPEGs: `000123.jpg` (wrist), `front_000123.jpg` (front). For a hand-guided demo, the action is where the arm
+is 2 frames later, the way a leader arm would have commanded it. The trainer turns all of this into a
+**LeRobot v3.0 dataset** with `observation.state`, `action`, `observation.images.wrist`, `observation.images.front`.
+</details>
+
+---
+
+## E. Train a model
+
+In the panel's **Train on GPU** card: tick the dataset(s), check the model name (`v2`) → **⇪ Send to GPU & train** → confirm.
+
+```mermaid
+sequenceDiagram
+    participant P as 💻 Panel
+    participant S as 🖥️ GPU server
+    P->>S: rsync recordings
+    P->>S: start so101_train.py in tmux
+    Note over P: training on the GPU server, close the laptop now
+    S->>S: build LeRobot dataset (both cameras)
+    S->>S: pause the policy server, wait for GPU memory
+    S->>S: fine-tune π0.5 with LoRA (20k steps)
+    S->>S: register model, restart the policy server with it
+    P-->>S: every 30 s, read progress (step 8400 of 20000, 5 h 40 left)
+    Note over P,S: finished, v2 is loaded and ready in the Autopilot card
+```
+
+| | One camera | Two cameras |
+|---|---|---|
+| 20 000 steps | ~7.5 h | ~11–12 h |
+
+The panel shows the progress when you reopen it. The same thing from a terminal:
+`bash train_on_server.sh v2 --no-siddharth --only black_box2` (in `manual_control/`).
+
+<details>
+<summary>Under the hood</summary>
+
+- **LoRA** (rank 32) on π0.5's action expert and the language model's attention: fits next to other GPU jobs
+  (hard memory cap 52%, batch 4, auto-retry at batch 2 if memory runs out).
+- **Starts from a π0.5 model already fine-tuned on SO-101 box→tray demos**, so it learns your task fast.
+- **New camera, same weights:** lerobot-train keeps the starting model's camera list, which would silently ignore the
+  front camera. `so101_train.py` starts from a copy of the model whose config lists both cameras.
+- Demos without every camera (older wrist-only ones) are skipped: keep two-camera demos in their own dataset.
+- Stats are recomputed from your dataset, so models trained here use **your** calibration and need no offsets.
+</details>
+
+---
+
+## F. Autopilot
+
+1. **Autopilot** card: the new model is already loaded after training (*model v2 · cameras: wrist + front*).
+   For an older one: pick it → **Load** (~2 min).
+2. **Task:** one of the model's sentences (the box suggests them).
+3. **⤢ Go to start pose** → it says *✓ at the start pose*. Put the objects where they were in your demos.
+4. **2 · Dry run**: the model plans, the arm doesn't move. *first step jump* should be small.
+5. Hand near **Space** → **3 · ▶ Start autopilot**.
+
+| Setting | Default | Why |
+|---|---|---|
+| **speed °/s** | 50 | Hand-guided demos move at 40–70°/s. Too slow and the arm lags behind what the model expects. |
+| **grip lead** | 15 steps (0.5 s) | Opens the gripper earlier than planned, so the fingers are open before they reach the object. Closing stays on time. |
+| **steps/chunk** | 20 | How many of the model's 50 planned steps run before it looks again (20 = 0.67 s). |
+| **limit s** | 60 | The run stops by itself after this. |
+
+---
+
+## 💡 What we learned the hard way
+
+| Symptom | Real cause | Fix (now built in) |
+|---|---|---|
+| Arm wanders off to one side | It wasn't at the start pose, so the camera saw a view it never trained on | Autopilot refuses to start more than 6° from the start pose |
+| Moves in slow motion, overshoots, gets lost | Demos were played back at the 25°/s jog speed, half the demo speed | Separate Autopilot speed cap (50°/s) |
+| Reaches the object, knocks it away | The gripper opened too late | **grip lead** opens it 0.5 s early |
+| Box placed differently → fails | The model only knows the scenes in your demos | Record with objects in slightly different spots; set the scene like the demos |
+| Someone else's model almost works | Different calibration of the same arm | Camera-measured offsets ([docs/AUTOPILOT.md](docs/AUTOPILOT.md)), or just record your own demos |
+| Front camera silently ignored | lerobot-train keeps the starting model's camera list | Trainer rewrites the starting config |
+| Gripper stuck, Park never finishes | Gripper overload protection tripped on an object | Park finishes anyway; power-cycle to reset the motor |
+
+---
+
+## 📁 Repository layout
 
 ```
-README.md                      this guide
-manual_control/
-  control_panel.py             the panel: web server + 50 Hz safe control loop + Autopilot + demo recorder
-  index.html                   the dashboard page
-  autopilot.json               Autopilot settings + the lab arm's calibration offsets for the box->tray model
-  autopilot_reference.jpg      start view of the box->tray demos
-  measure_offsets.sh           measure those offsets with the camera (arm never moves)
-  capture_samples.py           used by measure_offsets.sh
-  train_on_server.sh           upload your demos and train a new model on the GPU server
-policy_server/                 runs on the GPU server (LeRobot 0.7.0)
-  policy_server.py             HTTP policy server the Autopilot talks to (port 8770)
-  so101_train.py               recordings -> LeRobot dataset -> pi0.5 LoRA fine-tune -> registry
-  capped_train.py              lerobot-train with a GPU memory cap
-  pose_regressor.py            camera pose reader for measure_offsets.sh
-  setup_server.sh              one-time setup of a new server
-  registry.example.json        template for the list of loadable models
-scripts/
-  setup_wsl.sh                 step 4 in one go (uv, venv, LeRobot, port permissions)
-  install_calibration.sh       step 7A: install the lab arm's shared calibration
-  probe_arm.py                 read-only health check of the arm
-  list_camera_formats.py       which formats each camera supports (MJPG / YUYV)
-  run_robot_client.py          LeRobot async robot client wrapper (for a policy server)
+manual_control/                 💻 laptop (WSL, LeRobot 0.4.4)
+  control_panel.py              the panel: 50 Hz safe control loop, web server, recorder, Autopilot, trainer
+  index.html                    the dashboard
+  train_on_server.sh            upload demos + start training on the GPU (the panel's Train button runs it)
+  autopilot.json                Autopilot settings + calibration offsets for the box→tray model
+  measure_offsets.sh, capture_samples.py, autopilot_reference.jpg   camera-based offset measurement
+policy_server/                  🖥️ GPU server (LeRobot 0.7.0)
+  policy_server.py              HTTP policy server: /info /models /load /act (port 8770, multi-camera)
+  so101_train.py                recordings → LeRobot dataset → π0.5 LoRA → registry
+  capped_train.py               lerobot-train with a GPU memory cap
+  setup_server.sh               one-time setup of a new server
+  pose_regressor.py             camera pose reader for measure_offsets.sh
+  registry.example.json         list of loadable models
+scripts/                        setup_wsl.sh · install_calibration.sh · probe_arm.py · list_camera_formats.py · run_robot_client.py
+calibration/                    the lab arm's shared calibration
 docs/
-  AUTOPILOT.md                 Autopilot, recording and training guide
-  GPU_SERVER.md                remote GPU + pi0.5 setup
-  TROUBLESHOOTING.md           fixes for every problem we hit
-calibration/
-  tushaar_so101_follower.json  the lab arm's shared calibration (install with scripts/install_calibration.sh)
+  AUTOPILOT.md                  Autopilot, recording and training in depth (offsets, cameras, settings)
+  GPU_SERVER.md                 SSH, server environment, GPU memory, async-inference alternative
+  TROUBLESHOOTING.md            every problem we hit and its fix
 ```
 
-Built on [LeRobot](https://github.com/huggingface/lerobot) by Hugging Face.
+---
+
+<div align="center">
+
+Built on 🤗 [LeRobot](https://github.com/huggingface/lerobot) and [π0.5](https://www.physicalintelligence.company/blog/pi05) ·
+starting model and box→tray demos by [Siddharth Maramreddy](https://huggingface.co/SiddharthMaramreddy)
+
+**Show it 50 times. Then let it go. 🦾**
+
+</div>

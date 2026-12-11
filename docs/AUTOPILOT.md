@@ -19,8 +19,14 @@ What has been tested: `put the box in the pink tray` with Siddharth's model, liv
 
 ## 0. Once per laptop session
 
-1. Panel running and **Connected** (README steps 3 and 9).
-2. Nothing else: **the panel opens the SSH tunnel to the GPU server by itself** when it starts, and reopens
+1. Attach **both cameras** to Ubuntu, with an Ubuntu window open (PowerShell; the busids are in `usbipd list`):
+   `usbipd attach --wsl --busid 1-1` (arm), `usbipd attach --wsl --busid 1-2` (wrist camera),
+   `usbipd attach --wsl --busid 1-3` (front camera, Lenovo FHD Webcam). New camera: once, in an **admin**
+   PowerShell, `usbipd bind --busid <busid>` first.
+   The panel finds them itself and prints `cameras: wrist = /dev/video0, front = /dev/video2`: the gripper camera
+   (USB2.0_CAM1) is **wrist**, the other one **front**. Override: `--camera wrist=/dev/video0 --camera front=/dev/video2`.
+2. Panel running and **Connected** (README steps 3 and 9).
+3. Nothing else: **the panel opens the SSH tunnel to the GPU server by itself** when it starts, and reopens
    it if the connection drops. The panel log shows *Opened the SSH tunnel to the GPU server (so101-gpu)*.
    The Autopilot card should show **● ready · model …**.
    (Other server: `--tunnel-host <ssh alias>`. Turn it off with `--no-tunnel`. Opening it by hand still works:
@@ -55,12 +61,25 @@ stay inside our arm's joint limits.
 3. **2 · Dry run**: the arm does not move, the model only predicts. **first step jump** should be small (under ~15°).
 4. **Motors ON** (the arm holds where it is), hand near **Space**, then **3 · ▶ Start autopilot**.
 
+**Before Start**, the card checks the arm is within 6° of the start pose your demos began at (*✓ at the start
+pose*); otherwise press **⤢ Go to start pose**. Put the objects where they were in the demos: the model only knows
+those scenes. **speed °/s** (default 50) is the Autopilot's own speed cap: hand-guided demos move at 40–70°/s, and
+replaying them at the 25°/s jog speed makes the arm lag behind the model. **grip lead** (default 15 steps = 0.5 s)
+opens the gripper that much earlier than the model planned (closing stays on time), so the fingers are open
+before they reach the object.
+
 **Safety while it runs:** it stops by itself when one move would be more than 25°, and after 60 s.
 **Space / Esc / STOP / Hold / Park** stop it at once and the arm holds where it is. All panel limits still
 apply (joint limits, speed cap, stall guard, gripper torque cap). *Steps per chunk* and *time limit* are
-under *1 · Calibration offsets*; the 25° jump limit is `max_jump` in `autopilot.json`.
+next to speed and grip lead; the 25° jump limit is `max_jump` in `autopilot.json`.
 
 ## 2. Teach it a new task
+
+**Two cameras, like LIBERO.** LIBERO gives the model a wrist camera *and* an agent-view camera that sees
+the whole scene. Here: **wrist** (on the gripper: fine detail for grasping) and **front** (a webcam that sees the
+whole table: where things are). Every demo records every connected camera, the dataset gets
+`observation.images.wrist` + `observation.images.front`, and the Autopilot sends both pictures. Mount the front
+camera firmly: if it moves, models trained before see a different scene.
 
 **Start pose (once):** every demo, and every Autopilot run, should start from the same arm pose, for example
 stretched up so the wrist camera sees the whole table. Move the arm there (by hand while limp, or with keys
@@ -84,28 +103,42 @@ What is saved: `~/so101_control/recordings/<dataset>/episode_NNNNNN/`, with came
 `episode.json`. That file holds the joint positions at 30 fps, the actions, the task sentence and a copy of the
 calibration. (A limp, hand-guided demo has no motor commands. Its action is the arm's position 2 frames later.)
 
-**Train** (inside Ubuntu on the laptop):
+**Train from the panel** (*Train on GPU* card): tick the dataset(s), check the model name (`v2`, …) and steps,
+press **⇪ Send to GPU & train** and confirm. The card shows the upload, then the server's progress
+(`step/total [time left]`) every 30 s, and *✓ finished* at the end. The laptop may be closed once it says
+*training on the GPU server*; reopen the panel later to see where it is.
+
+**Cameras in training:** a model uses every camera its demos were recorded with. Demos recorded before the
+front camera (wrist only) are **skipped** in a two-camera training, so keep two-camera demos in their own
+dataset (e.g. `black_box2`). The card shows the cameras of each dataset (`70× wrist`, `40× wrist + front`).
+lerobot-train keeps the starting model's list of cameras, so `so101_train.py` starts from a copy of Siddharth's
+model (same weights) whose config lists both cameras; otherwise the front camera would be silently ignored.
+
+**Train from the terminal** (same thing, inside Ubuntu on the laptop):
 ```bash
 cd ~/so101_control/manual_control
 bash train_on_server.sh v1                 # all your recordings + Siddharth's 50 box→tray demos
 bash train_on_server.sh v1 --no-siddharth  # only your recordings
 bash train_on_server.sh v1 --no-siddharth --only black_box   # only these dataset folders (comma-separated)
-STEPS=30000 bash train_on_server.sh v2     # longer (default 20000 steps ≈ 7–8 h)
+STEPS=30000 bash train_on_server.sh v2     # longer (default 20000 steps ≈ 7–8 h; two cameras ≈ 11–12 h)
 ssh so101-gpu "tail -f /mnt/disk2/tushaar/so101_system/logs/pipeline_v1.log"   # progress
 ```
 On the server, `so101_train.py`:
 1. **Builds one LeRobot v3.0 dataset** from all recordings. Every frame is labelled with its task sentence.
    Siddharth's demos are converted to our calibration with the offsets.
+   Cameras: every camera of the selected demos (`--cameras wrist` to force wrist only).
 2. **Pauses the policy server** (Autopilot is unavailable while training) and waits for enough free GPU memory.
 3. **Fine-tunes pi0.5** with LoRA, starting from Siddharth's model. It uses MEAN_STD stats from the new dataset,
    frozen vision and a hard GPU-memory cap.
-4. **Registers** the model in `registry.json` with its task sentences, then restarts the policy server.
+4. **Registers** the model in `registry.json` with its task sentences and cameras, makes it the default and
+   restarts the policy server, which loads it (it restarts itself if it ever exits).
 
 It prints what it will train on (demos per task sentence) before starting. When it says *Started training*,
 the laptop can be closed: everything runs on the server.
 
-**Use it:** when the log says `DONE`, open the Autopilot card. Choose **v1** under Model, press **Load**
-(about 1–2 min), type one of its task sentences (the box suggests them), press **⤢ Go to start pose**, then dry run
+**Use it:** when the log says `DONE` (card: *✓ finished*), the new model is already loading on the server
+(about 2 min). The Autopilot card shows *model v2 · cameras: wrist + front*. (For an older model: choose it under
+Model and press **Load**.) Then type one of its task sentences (the box suggests them), press **⤢ Go to start pose**, then dry run
 and start as above.
 Models trained here use **our** calibration, so they need no offsets.
 
@@ -137,5 +170,8 @@ on the laptop before running the two laptop scripts.
 | Arm hovers / moves a little in place | Wrong offsets: `measure_offsets.sh`, then dry run. Large *first step jump* = wrong offsets or wrong start pose. |
 | Stops with *model wanted an instant jump* | Start pose too far from the demos, or bad offsets. |
 | Almost grabs, misses by a bit | Normal with someone else's demos: record 30–50 of your own and train (no offsets then). |
-| Save says *no camera images* | The camera is not streaming: re-attach it (`usbipd attach --wsl --busid 1-2`) and restart the panel. |
+| Save says *no images from camera(s) …* | That camera is not streaming: re-attach it (`usbipd attach --wsl --busid 1-2` wrist, `1-3` front) and restart the panel. |
+| Autopilot: *trained with camera(s) wrist, front, but front is not connected* | Attach the front camera, restart the panel. |
+| Arm goes somewhere else entirely | Not at the start pose, or the objects / front camera are not where they were in the demos. |
+| Gripper bumps the object | Raise **grip lead** (20–25). |
 | Training waits forever | `nvidia-smi`: something else holds the GPU. The log says *waiting for GPU*. |

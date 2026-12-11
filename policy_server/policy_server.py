@@ -13,7 +13,8 @@ HTTP (127.0.0.1 only; the laptop reaches it through: ssh -N -L 8770:127.0.0.1:87
   GET  /info               loaded model, its tasks, fps, calibration mode
   GET  /models             the registry
   POST /load {"name": ..}  switch model (takes ~1-2 min)
-  POST /act  {"state": [6], "image_jpeg_b64": "...", "task": "..."} -> {"actions": [[6] x chunk], "infer_ms"}
+  POST /act  {"state": [6], "images_jpeg_b64": {"wrist": "...", "front": "..."}, "task": "..."}
+                           -> {"actions": [[6] x chunk], "infer_ms"}   (old clients: "image_jpeg_b64" = wrist)
 
   python policy_server.py --registry /path/registry.json [--model NAME] [--port 8770] [--gpu-fraction 0.42]
 """
@@ -74,10 +75,11 @@ class Server:
             else:  # never serve a randomly initialised model
                 raise FileNotFoundError(f"no model.safetensors or adapter in {path}")
             pre, post = make_pre_post_processors(cfg, pretrained_path=path)
-            image_key = next(k for k in cfg.input_features if k.startswith("observation.images."))
-            c, h, w = cfg.input_features[image_key].shape
+            # every camera the model was trained with: observation.images.<camera> -> (h, w)
+            images = {k.split(".")[-1]: list(cfg.input_features[k].shape[1:])
+                      for k in cfg.input_features if k.startswith("observation.images.")}
             self.policy, self.pre, self.post = policy, pre, post
-            self.info = {"loaded": name, "loading": None, "path": path, "image_key": image_key, "image_hw": [h, w],
+            self.info = {"loaded": name, "loading": None, "path": path, "cameras": list(images), "image_hw": images,
                          "joints": cfg.action_feature_names, "chunk": cfg.chunk_size, "fps": entry.get("fps", 30),
                          "tasks": entry.get("tasks", []), "calibration": entry.get("calibration", "ours"),
                          "note": entry.get("note", ""), "load_s": round(time.time() - t)}
@@ -86,15 +88,22 @@ class Server:
     def act(self, body):
         if self.policy is None:
             raise RuntimeError(f"no model loaded (loading: {self.info.get('loading')})")
-        h, w = self.info["image_hw"]
-        img = Image.open(io.BytesIO(base64.b64decode(body["image_jpeg_b64"]))).convert("RGB")
-        if img.size != (w, h):
-            img = img.resize((w, h))
-        image = torch.from_numpy(np.asarray(img, dtype=np.float32) / 255.0).permute(2, 0, 1).contiguous()
+        jpegs = dict(body.get("images_jpeg_b64") or {})
+        if "image_jpeg_b64" in body:
+            jpegs.setdefault("wrist", body["image_jpeg_b64"])
+        missing = [c for c in self.info["cameras"] if c not in jpegs]
+        if missing:
+            raise ValueError(f"model {self.info['loaded']} needs camera(s) {missing}")
+        obs = {}
+        for cam, (h, w) in self.info["image_hw"].items():
+            img = Image.open(io.BytesIO(base64.b64decode(jpegs[cam]))).convert("RGB")
+            if img.size != (w, h):
+                img = img.resize((w, h))
+            obs[f"observation.images.{cam}"] = torch.from_numpy(np.asarray(img, dtype=np.float32) / 255.0).permute(2, 0, 1).contiguous()
         state = torch.tensor(body["state"], dtype=torch.float32)
         if state.shape != (len(self.info["joints"]),):
             raise ValueError(f"state must have {len(self.info['joints'])} values")
-        obs = {"observation.state": state, self.info["image_key"]: image, "task": body.get("task", "")}
+        obs.update({"observation.state": state, "task": body.get("task", "")})
         with self.lock, torch.no_grad():
             t = time.monotonic()
             chunk = self.post(self.policy.predict_action_chunk(self.pre(obs)))
