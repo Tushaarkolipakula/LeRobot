@@ -11,7 +11,7 @@
 ![Platform](https://img.shields.io/badge/Windows%2011-WSL2%20Ubuntu-0078d4?style=for-the-badge&logo=windows)
 ![No leader arm](https://img.shields.io/badge/leader%20arm-not%20needed-2ea44f?style=for-the-badge)
 
-<img src="docs/img/panel.png" alt="The SO-101 control panel: six joint cards, Autopilot, Record demos and Train on GPU" width="100%">
+<img src="docs/img/panel.png" alt="The SO-101 control panel: six joint cards, Autopilot and Record demos" width="100%">
 
 <sub>The control panel (simulation mode). Every joint live at 50 Hz · Autopilot · demo recorder · one-click GPU training.</sub>
 
@@ -37,6 +37,9 @@ flowchart LR
     C --> D["🤖 Autopilot<br/>type the task, press Start"]
     D -.->|misses? record more demos| A
 ```
+
+<p align="center"><img src="docs/img/cards.png" width="100%" alt="The three learning cards: Record demos, Train on GPU, Autopilot"><br>
+<sub>Record → Train → Autopilot, from our own panel while a model is being prepared on the GPU server (buttons are grey because the arm is unplugged).</sub></p>
 
 > **Tried on a real arm.** With [Siddharth's box→tray model](https://huggingface.co/SiddharthMaramreddy/pi05_so101_box_tray)
 > and camera-measured calibration offsets, our arm picked up a box and put it in the tray (after one small nudge).
@@ -286,7 +289,12 @@ Test: `ssh so101-gpu nvidia-smi`. *(Another name? Start the panel with `--tunnel
 git clone https://github.com/Tushaarkolipakula/LeRobot && cd LeRobot/policy_server
 SO101_HOME=/data/so101_system bash setup_server.sh
 ```
-On the laptop, point the scripts at that folder: `export SO101_REMOTE=/data/so101_system` (add it to `~/.bashrc`).
+On the laptop, point the panel at that folder, then open a new Ubuntu window:
+```bash
+echo 'export SO101_REMOTE=/data/so101_system' >> ~/.bashrc
+```
+(The scripts expect the server's Python env in `$SO101_REMOTE/env`, where the setup script puts it. If you moved it with
+`SO101_ENV`, also export `SO101_PY=<that env>/bin/python`.)
 
 **3. Check:** restart the panel. The Autopilot card says **● ready · model …**.
 
@@ -414,6 +422,13 @@ The panel shows the progress when you reopen it. The same thing from a terminal:
 | Someone else's model almost works | Different calibration of the same arm | Camera-measured offsets ([docs/AUTOPILOT.md](docs/AUTOPILOT.md)), or just record your own demos |
 | Front camera silently ignored | lerobot-train keeps the starting model's camera list | Trainer rewrites the starting config |
 | Gripper stuck, Park never finishes | Gripper overload protection tripped on an object | Park finishes anyway; power-cycle to reset the motor |
+
+---
+
+## 🤗 Our demos
+
+[**so101_black_box**](https://huggingface.co/datasets/GleefulWash/so101_black_box): 70 hand-guided demos of *pick up the
+black box* (15 min, wrist camera), in LeRobot v3.0 format. Recorded with this panel.
 
 ---
 

@@ -25,7 +25,7 @@ What has been tested: `put the box in the pink tray` with Siddharth's model, liv
    PowerShell, `usbipd bind --busid <busid>` first.
    The panel finds them itself and prints `cameras: wrist = /dev/video0, front = /dev/video2`: the gripper camera
    (USB2.0_CAM1) is **wrist**, the other one **front**. Override: `--camera wrist=/dev/video0 --camera front=/dev/video2`.
-2. Panel running and **Connected** (README steps 3 and 9).
+2. Panel running and **Connected** (README parts A and B).
 3. Nothing else: **the panel opens the SSH tunnel to the GPU server by itself** when it starts, and reopens
    it if the connection drops. The panel log shows *Opened the SSH tunnel to the GPU server (so101-gpu)*.
    The Autopilot card should show **● ready · model …**.
@@ -104,6 +104,7 @@ What is saved: `~/so101_control/recordings/<dataset>/episode_NNNNNN/`, with came
 calibration. (A limp, hand-guided demo has no motor commands. Its action is the arm's position 2 frames later.)
 
 **Train from the panel** (*Train on GPU* card): tick the dataset(s), check the model name (`v2`, …),
+choose the *Quality* (**12 hours**, **Best**, **Faster** or **Quick**), leave *Start from* on **Automatic**,
 press **⇪ Send to GPU & train** and confirm. The card shows the upload, then the server's progress
 (`step/total [time left]`) every 30 s, and *✓ finished* at the end. The laptop may be closed once it says
 *training on the GPU server*; reopen the panel later to see where it is.
@@ -111,8 +112,8 @@ press **⇪ Send to GPU & train** and confirm. The card shows the upload, then t
 **Cameras in training:** a model uses every camera its demos were recorded with. Demos recorded before the
 front camera (wrist only) are **skipped** in a two-camera training, so keep two-camera demos in their own
 dataset (e.g. `black_box2`). The card shows the cameras of each dataset (`70× wrist`, `40× wrist + front`).
-lerobot-train keeps the starting model's list of cameras, so `so101_train.py` starts from a copy of Siddharth's
-model (same weights) whose config lists both cameras; otherwise the front camera would be silently ignored.
+lerobot-train keeps the starting model's list of cameras, so `so101_train.py` starts from a copy of the
+starting model (same weights) whose config lists both cameras; otherwise the front camera would be silently ignored.
 
 **Train from the terminal** (same thing, inside Ubuntu on the laptop):
 ```bash
@@ -121,24 +122,32 @@ bash train_on_server.sh v1                 # all your recordings + Siddharth's 5
 bash train_on_server.sh v1 --no-siddharth  # only your recordings
 bash train_on_server.sh v1 --no-siddharth --only black_box   # only these dataset folders (comma-separated)
 PASSES=2 bash train_on_server.sh v2        # shorter (default: 4 passes over the demos)
+HOURS=12 bash train_on_server.sh v2        # fit into 12 h: every new demo about twice + some it already knows
 START=fresh bash train_on_server.sh v2     # start from the original box model instead of your newest one
 ssh so101-gpu "tail -f /mnt/disk2/tushaar/so101_system/logs/pipeline_v1.log"   # progress
 ```
 On the server, `so101_train.py`:
-1. **Builds one LeRobot v3.0 dataset** from all recordings. Every frame is labelled with its task sentence.
+1. **Plans:** picks the starting model (your newest one with the same cameras and one of the tasks; the first time,
+   Siddharth's) and keeps some demos out of training for the test. If you recorded every sentence in each layout, it
+   keeps whole layouts aside; otherwise 5% of each task.
+2. **Builds one LeRobot v3.0 dataset** from the other demos. Every frame is labelled with its task sentence. Glitched
+   joint readings are repaired and long pauses cut.
    Siddharth's demos are converted to our calibration with the offsets.
    Cameras: every camera of the selected demos (`--cameras wrist` to force wrist only).
-2. **Pauses the policy server** (Autopilot is unavailable while training) and waits for enough free GPU memory.
-3. **Fine-tunes pi0.5** with LoRA, starting from Siddharth's model. It uses MEAN_STD stats from the new dataset,
-   frozen vision and a hard GPU-memory cap.
-4. **Registers** the model in `registry.json` with its task sentences and cameras, makes it the default and
-   restarts the policy server, which loads it (it restarts itself if it ever exits).
+3. **Pauses the policy server** (Autopilot is unavailable while training) and waits for enough free GPU memory.
+4. **Fine-tunes pi0.5** with LoRA: frozen vision, a hard GPU-memory cap, varied pictures and sentences, stats from the
+   new dataset (QUANTILES for the joint state, MEAN_STD for the actions). If it is killed halfway, it carries on from its
+   last checkpoint.
+5. **Tests** the last 4 checkpoints and the starting model on the demos it kept out (`so101_test.py`: distance to the
+   demo's path and grasp, and whether the right sentence wins) and keeps the best checkpoint.
+6. **Registers** the model in `registry.json` with its task sentences, cameras and score. It becomes the default, unless
+   the model it started from scored better. Then the policy server restarts and loads the default.
 
 It prints what it will train on (demos per task sentence) before starting. When it says *Started training*,
 the laptop can be closed: everything runs on the server.
 
-**Use it:** when the log says `DONE` (card: *✓ finished*), the new model is already loading on the server
-(about 2 min). The Autopilot card shows *model v2 · cameras: wrist + front*. (For an older model: choose it under
+**Use it:** when the log says `DONE` (card: *✓ finished*), the default model is already loading on the server
+(about 2 min): the new one, unless the old one scored better. The Autopilot card shows *model v2 · cameras: wrist + front*. (For an older model: choose it under
 Model and press **Load**.) Then type one of its task sentences (the box suggests them), press **⤢ Go to start pose**, then dry run
 and start as above.
 Models trained here use **our** calibration, so they need no offsets.
@@ -154,13 +163,15 @@ One model can know many tasks: record each task under its own sentence, then tra
 | `manual_control/measure_offsets.sh` + `capture_samples.py` | laptop | camera-based offset measurement (read-only) |
 | `manual_control/train_on_server.sh` | laptop | upload recordings, start training on the server |
 | `policy_server/policy_server.py` | server | HTTP policy server: `/info`, `/models`, `/load`, `/act` (port 8770) |
-| `policy_server/so101_train.py` | server | build dataset → train (LoRA) → register |
-| `policy_server/capped_train.py` | server | `lerobot-train` with a GPU memory cap |
+| `policy_server/so101_train.py` | server | plan → build dataset → train (LoRA) → test → register |
+| `policy_server/so101_test.py` | server | scores models on demos they never trained on |
+| `policy_server/capped_train.py` | server | `lerobot-train` with a GPU memory cap + picture and sentence variation |
 | `policy_server/pose_regressor.py` | server | camera pose reader for offset measurement |
 | `policy_server/setup_server.sh` | server | one-time setup of a **new** server (the lab server is already set up) |
 
-Other servers: set `SO101_SERVER` (ssh alias), `SO101_REMOTE` (server folder) and `SO101_PY` (server Python)
-on the laptop before running the two laptop scripts.
+Other servers: on the laptop, set `SO101_REMOTE` (the `SO101_HOME` folder on the server) in `~/.bashrc`, and
+`SO101_SERVER` if its ssh alias is not `so101-gpu`. `SO101_PY` is only needed if you put the server's Python env
+somewhere else than `$SO101_REMOTE/env`.
 
 ## 4. Troubleshooting
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# README step 4 in one go, inside Ubuntu (WSL or native):
+# README step A3 in one go, inside Ubuntu (WSL or native):
 #   uv + a Python 3.10 venv at ~/so101_control/.venv + LeRobot 0.4.4 (Feetech motors)
 #   + permission for your user to open the arm's serial port and cameras.
 # Safe to re-run. Touches no hardware.
@@ -30,5 +30,5 @@ if ! id -nG "$USER" | grep -qw dialout; then
 fi
 
 echo
-echo "Done. Next: README step 5 (lerobot-find-port), using:"
+echo "Done. Next: find the port with lerobot-find-port, then calibration (README A3 and A4), using:"
 echo "  source $VENV_DIR/.venv/bin/activate"

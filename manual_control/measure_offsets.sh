@@ -11,7 +11,9 @@ set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 SERVER="${SO101_SERVER:-so101-gpu}"                        # ssh alias of the GPU server
 REMOTE="${SO101_REMOTE:-/mnt/disk2/tushaar/so101_system}"   # SO101_HOME on the server
-PY="${SO101_PY:-/mnt/disk2/tushaar/envs/lerobot070/bin/python}"
+if [ "$REMOTE" = /mnt/disk2/tushaar/so101_system ]; then PY=/mnt/disk2/tushaar/envs/lerobot070/bin/python  # lab server
+else PY="$REMOTE/env/bin/python"; fi                          # where setup_server.sh puts it
+PY="${SO101_PY:-$PY}"
 RUN="offsets_$(date +%Y%m%d_%H%M%S)"
 OUT="$HERE/../offset_samples/$RUN"
 

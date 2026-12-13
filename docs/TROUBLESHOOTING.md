@@ -48,7 +48,7 @@ frame is lost. The panel asks for **MJPG** (compressed), which fixes it. Check t
 `python3 scripts/list_camera_formats.py`. For LeRobot's own tools, add `fourcc: MJPG` to the camera config.
 
 **No camera found / black image**
-- Is it attached with usbipd (step 3)? `ls /dev/video*`
+- Is it attached with usbipd (README A2)? `ls /dev/video*`
 - One USB camera usually creates **two** nodes, `/dev/video0` (picture) and `/dev/video1` (metadata only).
   Use the one that `list_camera_formats.py` marks as `capture`.
 - A completely black image is often the **lens cover** still on.

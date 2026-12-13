@@ -40,4 +40,5 @@ tmux kill-session -t so101_policy 2>/dev/null || true
 tmux new-session -d -s so101_policy "cd $SO101_HOME && HF_HOME=$HF_HOME $PY -u policy_server.py --registry registry.json --gpu-fraction 0.42 2>&1 | tee -a logs/policy_server.log; exec bash"
 echo
 echo "Done. Check in ~2 min:  curl -s localhost:8770/info"
-echo "On the laptop set:  export SO101_SERVER=<ssh alias> SO101_REMOTE=$SO101_HOME SO101_PY=$PY"
+echo "On the laptop, add to ~/.bashrc:  export SO101_REMOTE=$SO101_HOME SO101_PY=$PY"
+echo "(and SO101_SERVER=<ssh alias> if the server is not called so101-gpu in ~/.ssh/config)"

@@ -18,12 +18,13 @@ import numpy as np
 
 # Paths on the GPU server (defaults: the lab server; override with environment variables, see setup_server.sh)
 HOME = Path(os.environ.get("SO101_HOME", "/mnt/disk2/tushaar/so101_system"))
-ENV = Path(os.environ.get("SO101_ENV", "/mnt/disk2/tushaar/envs/lerobot070")) / "bin"
+ENV = Path(os.environ["SO101_ENV"]) / "bin" if os.environ.get("SO101_ENV") else Path(sys.executable).parent  # the env running this
 _LAB_BOX = Path("/mnt/disk2/tushaar/box_tray")
 _BOX = _LAB_BOX if _LAB_BOX.exists() else HOME / "box_tray"  # setup_server.sh downloads them to HOME/box_tray
 SIDDHARTH_DATA = Path(os.environ.get("SO101_BOX_DATA", _BOX / "dataset"))
 INIT_MODEL = Path(os.environ.get("SO101_BOX_MODEL", _BOX / "model"))
-HF_HOME = os.environ.get("HF_HOME", "/mnt/disk2/tushaar/hf_home")
+_LAB_HF = Path("/mnt/disk2/tushaar/hf_home")
+HF_HOME = os.environ.get("HF_HOME") or str(_LAB_HF if _LAB_HF.exists() else HOME / "hf_home")  # setup_server.sh: HOME/hf_home
 JOINTS = ["shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll", "gripper"]
 FPS = 30
 GLITCH_DEG = 25.0  # a joint reading this far from its neighbours in time is a bus glitch

@@ -5,7 +5,7 @@
 #   bash scripts/install_calibration.sh            # install calibration/tushaar_so101_follower.json
 #   bash scripts/install_calibration.sh --force    # replace a different existing file (old one is backed up)
 #
-# Touches no hardware. Only for the lab arm: if you have your own arm, calibrate it yourself (README step 7B).
+# Touches no hardware. Only for the lab arm: if you have your own arm, calibrate it yourself (README A4).
 set -euo pipefail
 
 ID="tushaar_so101_follower"

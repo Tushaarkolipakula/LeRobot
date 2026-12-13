@@ -21,7 +21,9 @@ NAME="${1:?usage: bash train_on_server.sh <model_name> [--no-siddharth] [--only 
 shift
 SERVER="${SO101_SERVER:-so101-gpu}"                        # ssh alias of the GPU server
 REMOTE="${SO101_REMOTE:-/mnt/disk2/tushaar/so101_system}"   # SO101_HOME on the server
-PY="${SO101_PY:-/mnt/disk2/tushaar/envs/lerobot070/bin/python}"
+if [ "$REMOTE" = /mnt/disk2/tushaar/so101_system ]; then PY=/mnt/disk2/tushaar/envs/lerobot070/bin/python  # lab server
+else PY="$REMOTE/env/bin/python"; fi                          # where setup_server.sh puts it
+PY="${SO101_PY:-$PY}"
 HERE="$(cd "$(dirname "$0")" && pwd)"
 REC="$HERE/../recordings"
 PASSES="${PASSES:-4}"; START="${START:-auto}"; HOURS="${HOURS:-0}"; STEPS="${STEPS:-0}"
@@ -71,6 +73,14 @@ elif sid:
 if all(not set(every) <= set(cams) for (_, cams) in tasks):
     sys.exit("No demo has every camera")
 P
+
+# Is the server ready? Check before the upload, not after it
+code=0; ssh -n "$SERVER" "test -x '$PY' && test -f '$REMOTE/so101_train.py'" || code=$?
+if [ $code = 255 ]; then echo "Cannot reach the GPU server '$SERVER' over ssh."; exit 1
+elif [ $code != 0 ]; then
+  echo "The training software is not on $SERVER (looked for $PY and $REMOTE/so101_train.py)."
+  echo "Run policy_server/setup_server.sh there. On the laptop, SO101_REMOTE must be its SO101_HOME folder."; exit 1
+fi
 
 if [ "$SIDDHARTH" = 1 ]; then
   python3 - "$HERE/autopilot.json" <<'P' || exit 1
