@@ -103,7 +103,7 @@ What is saved: `~/so101_control/recordings/<dataset>/episode_NNNNNN/`, with came
 `episode.json`. That file holds the joint positions at 30 fps, the actions, the task sentence and a copy of the
 calibration. (A limp, hand-guided demo has no motor commands. Its action is the arm's position 2 frames later.)
 
-**Train from the panel** (*Train on GPU* card): tick the dataset(s), check the model name (`v2`, …) and steps,
+**Train from the panel** (*Train on GPU* card): tick the dataset(s), check the model name (`v2`, …),
 press **⇪ Send to GPU & train** and confirm. The card shows the upload, then the server's progress
 (`step/total [time left]`) every 30 s, and *✓ finished* at the end. The laptop may be closed once it says
 *training on the GPU server*; reopen the panel later to see where it is.
@@ -120,7 +120,8 @@ cd ~/so101_control/manual_control
 bash train_on_server.sh v1                 # all your recordings + Siddharth's 50 box→tray demos
 bash train_on_server.sh v1 --no-siddharth  # only your recordings
 bash train_on_server.sh v1 --no-siddharth --only black_box   # only these dataset folders (comma-separated)
-STEPS=30000 bash train_on_server.sh v2     # longer (default 20000 steps ≈ 7–8 h; two cameras ≈ 11–12 h)
+PASSES=2 bash train_on_server.sh v2        # shorter (default: 4 passes over the demos)
+START=fresh bash train_on_server.sh v2     # start from the original box model instead of your newest one
 ssh so101-gpu "tail -f /mnt/disk2/tushaar/so101_system/logs/pipeline_v1.log"   # progress
 ```
 On the server, `so101_train.py`:

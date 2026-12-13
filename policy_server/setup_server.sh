@@ -16,7 +16,7 @@ export TORCH_HOME="${TORCH_HOME:-$SO101_HOME/torch_home}"
 PY="$SO101_ENV/bin/python"
 
 mkdir -p "$SO101_HOME"/{models,datasets,recordings,runs,logs,offset_samples,box_tray}
-cp "$HERE"/{policy_server.py,so101_train.py,pose_regressor.py,capped_train.py} "$SO101_HOME/"
+cp "$HERE"/{policy_server.py,so101_train.py,so101_test.py,pose_regressor.py,capped_train.py} "$SO101_HOME/"
 
 echo "== 1/5 Python env (LeRobot 0.7.0 with pi0.5, datasets, training, LoRA)"
 command -v uv >/dev/null || { curl -LsSf https://astral.sh/uv/install.sh | sh; export PATH="$HOME/.local/bin:$PATH"; }

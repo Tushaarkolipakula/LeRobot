@@ -38,8 +38,9 @@ flowchart LR
     D -.->|misses? record more demos| A
 ```
 
-> **It works on a real arm.** Our arm picks up a box and drops it in a tray with a model trained on
-> 70 hand-guided demos. Read [What we learned](#-what-we-learned-the-hard-way) before your first run: it saves hours.
+> **Tried on a real arm.** With [Siddharth's box→tray model](https://huggingface.co/SiddharthMaramreddy/pi05_so101_box_tray)
+> and camera-measured calibration offsets, our arm picked up a box and put it in the tray (after one small nudge).
+> Models trained on our own demos are still being tested on the arm. Read [What we learned](#-what-we-learned-the-hard-way) before your first run: it saves hours.
 
 ---
 
@@ -315,7 +316,9 @@ looking at the work area. Put the arm there and press **Save as start pose** (Re
 
 **Many tasks, one model:** put 5 objects on the table, give each its own sentence
 (`pick up the red cup`, `pick up the blue marker`, …), and record them **mixed** (task 1, 2, 3, … 1, 2, 3).
-Keep **all** objects on the table in every demo, so the model has to read your sentence to choose.
+Keep **all** objects on the table in every demo, so the model has to read your sentence to choose. Record **every
+sentence in each layout** before you move the objects: if a layout only ever goes with one sentence, the model learns the
+layout and ignores what you type.
 
 <details>
 <summary>What gets saved</summary>
@@ -330,7 +333,8 @@ is 2 frames later, the way a leader arm would have commanded it. The trainer tur
 
 ## E. Train a model
 
-In the panel's **Train on GPU** card: tick the dataset(s), check the model name (`v2`) → **⇪ Send to GPU & train** → confirm.
+In the panel's **Train on GPU** card: tick the dataset(s), check the model name (`v2`), choose the *Quality*
+(**12 hours**, or **Best** if you have the time) and leave *Start from* on **Automatic** → **⇪ Send to GPU & train** → confirm.
 
 ```mermaid
 sequenceDiagram
@@ -341,15 +345,20 @@ sequenceDiagram
     Note over P: training on the GPU server, close the laptop now
     S->>S: build LeRobot dataset (both cameras)
     S->>S: pause the policy server, wait for GPU memory
-    S->>S: fine-tune π0.5 with LoRA (20k steps)
+    S->>S: fine-tune π0.5 with LoRA (every demo seen 4 times)
+    S->>S: test the last 4 checkpoints on demos it never saw, keep the best
     S->>S: register model, restart the policy server with it
-    P-->>S: every 30 s, read progress (step 8400 of 20000, 5 h 40 left)
+    P-->>S: every 30 s, read progress (step 8400 of 50000, 25 h left)
     Note over P,S: finished, v2 is loaded and ready in the Autopilot card
 ```
 
-| | One camera | Two cameras |
+The time depends on your demos; the card shows an estimate. With two cameras on our shared RTX 3090 Ti:
+
+| Quality | 100 demos | 250 demos |
 |---|---|---|
-| 20 000 steps | ~7.5 h | ~11–12 h |
+| 12 hours (every new demo ~twice, plus some it already knows) | 12 h | 12 h |
+| Best (4 passes) | ~12 h | ~30 h |
+| Faster (2 passes) | ~6 h | ~15 h |
 
 The panel shows the progress when you reopen it. The same thing from a terminal:
 `bash train_on_server.sh v2 --no-siddharth --only black_box2` (in `manual_control/`).
@@ -358,8 +367,16 @@ The panel shows the progress when you reopen it. The same thing from a terminal:
 <summary>Under the hood</summary>
 
 - **LoRA** (rank 32) on π0.5's action expert and the language model's attention: fits next to other GPU jobs
-  (hard memory cap 52%, batch 4, auto-retry at batch 2 if memory runs out).
-- **Starts from a π0.5 model already fine-tuned on SO-101 box→tray demos**, so it learns your task fast.
+  (hard memory cap 52%, batch 6, auto-retry at batch 4 if memory runs out). If it is killed halfway, it carries on
+  from its last checkpoint.
+- **Starts from your newest model** that uses the same cameras and knows one of the tasks; the first time, from a π0.5
+  model already fine-tuned on SO-101 box→tray demos.
+- **Varied on purpose**, so it learns the objects and not the photos: light and colour on both cameras, a small crop and
+  tilt of the front view, and 3 of 10 frames get the task in other words (*grab the tape*).
+- **Cleans the demos:** repairs glitched joint readings and cuts long pauses.
+- **Tests itself:** 5% of the demos of each task are never trained on. `so101_test.py` scores the last checkpoints on them
+  (how close to the demo's path and grasp, and whether the right sentence wins). The best one is loaded, and if the model
+  it started from still scores better, that one stays the default.
 - **New camera, same weights:** lerobot-train keeps the starting model's camera list, which would silently ignore the
   front camera. `so101_train.py` starts from a copy of the model whose config lists both cameras.
 - Demos without every camera (older wrist-only ones) are skipped: keep two-camera demos in their own dataset.
@@ -412,7 +429,8 @@ manual_control/                 💻 laptop (WSL, LeRobot 0.4.4)
 policy_server/                  🖥️ GPU server (LeRobot 0.7.0)
   policy_server.py              HTTP policy server: /info /models /load /act (port 8770, multi-camera)
   so101_train.py                recordings → LeRobot dataset → π0.5 LoRA → registry
-  capped_train.py               lerobot-train with a GPU memory cap
+  so101_test.py                 scores models on demos they never trained on, picks the best checkpoint
+  capped_train.py               lerobot-train with a GPU memory cap + picture and sentence variation
   setup_server.sh               one-time setup of a new server
   pose_regressor.py             camera pose reader for measure_offsets.sh
   registry.example.json         list of loadable models

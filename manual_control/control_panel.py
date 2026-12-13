@@ -124,7 +124,25 @@ class Hardware:
         return False
 
     def read_positions(self):
-        return self.bus.sync_read("Present_Position")
+        """Joint positions. A glitch on the bus can return nonsense (seen in demos: 2677 deg). A sudden jump is only
+        believed when the next read agrees with it; otherwise it counts as a bus error (5 in a row freeze the arm)."""
+        def far(a, b):
+            return any(abs(a[j] - b[j]) > 15 for j in JOINTS)
+
+        p = self.bus.sync_read("Present_Position")
+        last = getattr(self, "_last_pos", None)
+        if last is None or far(p, last):
+            for _ in range(4):
+                q = self.bus.sync_read("Present_Position")
+                agree, p = not far(p, q), q
+                if agree:
+                    break
+            else:
+                raise RuntimeError("joint readings do not agree with each other")
+        if any(abs(p[j]) > 185 for j in JOINTS):
+            raise RuntimeError("impossible joint reading")
+        self._last_pos = dict(p)
+        return p
 
     def write_goals(self, goals):
         self.bus.sync_write("Goal_Position", goals)
@@ -1198,9 +1216,12 @@ class Trainer:
         self.remote = os.environ.get("SO101_REMOTE", "/mnt/disk2/tushaar/so101_system")
         self.out, self.progress, self.error = deque(maxlen=14), "", ""
         self.name, self.steps, self.datasets, self.state = None, 0, [], "idle"  # idle|uploading|training|done|failed
+        self.hours = 0  # or: fit everything into this many hours
+        self.passes = 0  # how often to go through all demos (the server works out the steps)
         try:
             st = json.loads(self.STATE.read_text())
             self.name, self.steps, self.datasets, self.state = st["name"], st["steps"], st["datasets"], st["state"]
+            self.passes, self.hours = st.get("passes", 0), st.get("hours", 0)
             if self.state == "uploading":  # the panel was closed during the upload: unknown, look at the server
                 self.state = "training"
             if self.state == "training":
@@ -1210,13 +1231,14 @@ class Trainer:
 
     def _save(self):
         self.STATE.write_text(json.dumps({"name": self.name, "steps": self.steps, "datasets": self.datasets,
-                                          "state": self.state}))
+                                          "passes": self.passes, "hours": self.hours, "state": self.state}))
 
     def snapshot(self):
-        return {"state": self.state, "name": self.name, "steps": self.steps, "datasets": self.datasets,
-                "out": list(self.out), "progress": self.progress, "error": self.error}
+        return {"state": self.state, "name": self.name, "steps": self.steps, "passes": self.passes, "hours": self.hours,
+                "datasets": self.datasets, "recipe": 3, "out": list(self.out), "progress": self.progress, "error": self.error}
 
-    def start(self, name, datasets, steps):
+    def start(self, name, datasets, passes=4, start="auto", hours=0):
+        """passes: how often to go through all demos. start: auto (our newest fitting model), fresh, or a model name."""
         import re, subprocess
         name = str(name).strip()
         if not re.fullmatch(r"[a-z0-9_]{1,30}", name):
@@ -1224,16 +1246,21 @@ class Trainer:
         datasets = [str(d) for d in datasets or []]
         if not datasets or not all(re.fullmatch(r"[a-z0-9_]{1,40}", d) for d in datasets):
             raise RuntimeError("Tick at least one dataset to train on")
-        steps = int(steps)
-        if not 1000 <= steps <= 100000:
-            raise RuntimeError("Steps: between 1000 and 100000 (20000 takes about 7.5 h)")
+        passes, hours = float(passes), float(hours)
+        if hours and not 3 <= hours <= 72:
+            raise RuntimeError("Hours: between 3 and 72")
+        if not 0.5 <= passes <= 10:
+            raise RuntimeError("Passes over the demos: between 0.5 and 10")
+        if not re.fullmatch(r"[A-Za-z0-9_]{1,40}", str(start)) or start == name:
+            raise RuntimeError("Give the new model another name than the model it starts from")
         if self.state in ("uploading", "training"):
             raise RuntimeError(f"'{self.name}' is still {self.state}: wait for it to finish")
-        self.name, self.steps, self.datasets, self.state = name, steps, datasets, "uploading"
+        self.name, self.steps, self.datasets, self.state = name, 0, datasets, "uploading"
+        self.passes, self.hours = passes, hours
         self.out.clear(); self.progress = self.error = ""
         self._save()
         cmd = ["bash", str(HERE / "train_on_server.sh"), name, "--no-siddharth", "--only", ",".join(datasets)]
-        env = {**os.environ, "STEPS": str(steps), "SO101_SERVER": self.host, "SO101_REMOTE": self.remote}
+        env = {**os.environ, "PASSES": str(passes), "HOURS": str(hours), "START": str(start), "SO101_SERVER": self.host, "SO101_REMOTE": self.remote}
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env,
                                 start_new_session=True)
         self.ctl.event(f"Training '{name}' on {', '.join(datasets)}: uploading the demos to the GPU server…")
@@ -1247,8 +1274,7 @@ class Trainer:
         code = proc.wait()
         if code == 0:
             self.state = "training"
-            self.ctl.event(f"'{self.name}' is training on the GPU server (about {self.steps * 1.4 / 3600:.0f}-{self.steps * 2.1 / 3600:.0f} h). "
-                           "The laptop can be closed; the Autopilot is unavailable until it ends.", "warn")
+            self.ctl.event(f"'{self.name}' is training on the GPU server. The laptop can be closed; the Autopilot is unavailable until it ends.", "warn")
             self._save()
             self._follow()
         else:
@@ -1260,7 +1286,7 @@ class Trainer:
         import subprocess
         R, n = self.remote, self.name
         cmd = (f"tail -n 1 {R}/logs/pipeline_{n}.log; echo @@; "
-               f"grep -ao '[0-9]*/{self.steps} \\[[^]]*\\]' {R}/logs/train_{n}.log 2>/dev/null | tail -n 1; echo @@; "
+               f"grep -ao '[0-9]*/[0-9]* \\[[^]]*step[^]]*\\]' {R}/logs/train_{n}.log 2>/dev/null | tail -n 1; echo @@; "
                f"tail -c 3000 {R}/logs/console_{n}.log 2>/dev/null | tr '\\r' '\\n' | grep -a -E 'Error|Traceback|failed' | tail -n 1")
         while self.state == "training":
             try:
@@ -1271,8 +1297,7 @@ class Trainer:
                 self.progress = (prog + "  ·  " if prog else "") + last[9:] if last else prog
                 if "DONE" in last:
                     self.state = "done"
-                    self.ctl.event(f"Training '{n}' finished: the GPU server is loading it (about 2 min), then it shows in "
-                                   "the Autopilot card")
+                    self.ctl.event(f"Training '{n}' finished: {last.split('DONE: ')[-1]}")
                     self._save()
                     return
                 if err and ("failed" in last or "Traceback" in err or "SystemExit" in err):
@@ -1388,7 +1413,8 @@ def make_handler(ctl, cams, ap, rec, trainer):
                 "/api/demo/start": lambda: rec.start(body.get("dataset", ""), body.get("task", ""), bool(body.get("limp"))),
                 "/api/demo/save": lambda: rec.save(),
                 "/api/demo/discard": lambda: rec.discard(),
-                "/api/train/start": lambda: trainer.start(body.get("name"), body.get("datasets"), body.get("steps", 20000)),
+                "/api/train/start": lambda: trainer.start(body.get("name"), body.get("datasets"), body.get("passes", 4), body.get("start", "auto"),
+                                                           body.get("hours", 0)),
             }
             fn = routes.get(self.path)
             if fn is None:

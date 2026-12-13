@@ -179,12 +179,15 @@
       <h2>Train on GPU <span class="muted" style="text-transform:none;letter-spacing:0">demos → new Autopilot model</span></h2>
       <div class="muted" style="font-size:12px">Datasets to train on:</div>
       <div id="trSets" style="margin:4px 0 6px"></div>
-      <div class="row"><span class="muted" style="width:56px">Model</span><input id="trName" type="text" placeholder="e.g. v2" style="flex:1">
-        <span class="muted">steps</span><input id="trSteps" type="number" min="1000" max="100000" step="1000" value="20000" style="width:72px"></div>
+      <div class="row"><span class="muted" style="width:56px">Model</span><input id="trName" type="text" placeholder="e.g. v2" style="flex:1"></div>
+      <div class="row"><span class="muted" style="width:56px">Quality</span><select id="trPasses" style="flex:1;min-width:0;background:#0a0c10;color:var(--txt);border:1px solid var(--line);border-radius:6px;padding:4px">
+        <option value="12h" selected>12 hours: new demos first, some old ones</option><option value="4">Best: sees every demo 4 times</option><option value="2">Faster: 2 times</option><option value="1">Quick trial: once</option></select></div>
+      <div class="row"><span class="muted" style="width:56px">Start from</span><select id="trFrom" style="flex:1;min-width:0;background:#0a0c10;color:var(--txt);border:1px solid var(--line);border-radius:6px;padding:4px"></select></div>
+      <div id="trEst" class="muted" style="font-size:12px;margin:2px 0 6px"></div>
       <button id="trStart" style="width:100%">⇪ Send to GPU &amp; train</button>
       <div id="trStat" class="muted" style="font-size:12px;margin-top:6px;white-space:pre-wrap"></div>
-      <p class="muted" style="margin:6px 0 0;font-size:12px">Uploads the demos and starts training on the GPU server; then the laptop can be closed.
-        20000 steps ≈ 7.5 h with one camera, ≈ 11–12 h with two. The Autopilot is off while it trains. When it finishes, the new model is loaded automatically.</p>
+      <p class="muted" style="margin:6px 0 0;font-size:12px">Uploads the demos, trains on the GPU server, then tests the last versions on demos it never saw and loads the best one.
+        Once it says training, the laptop can be closed. The Autopilot is off until it finishes.</p>
     </div>
 
     <div class="card">
@@ -509,26 +512,44 @@ function trRender() {
       let i = 2; while (used.has("v" + i)) i++; $("trName").value = "v" + i;
     }
   }
+  const from = $("trFrom"), names = [...$("apModel").options].map(o => o.value).filter(n => n !== "box_tray_siddharth");
+  if (from.dataset.key !== names.join()) {
+    const was = from.value || "auto"; from.dataset.key = names.join();
+    from.innerHTML = `<option value="auto">Automatic (recommended): your newest fitting model</option><option value="fresh">Fresh: the original box model</option>` +
+      names.map(n => `<option value="${esc(n)}">${esc(n)}</option>`).join("");
+    from.value = [...from.options].some(o => o.value === was) ? was : "auto";
+  }
+  const e = trEstimate();
+  $("trEst").textContent = e.eps ? `${e.eps} demos, about ${e.hours} hours` : "";
   const busy = t.state === "uploading" || t.state === "training";
   $("trStart").disabled = busy;
   const head = {idle: "", uploading: "⇪ uploading demos to the GPU server…", training: "⚙ training on the GPU server",
-                done: "✓ finished: loading on the GPU server (~2 min), then it is ready in the Autopilot card", failed: "✕ failed"}[t.state] || t.state;
+                done: "✓ finished", failed: "✕ failed"}[t.state] || t.state;
   $("trStat").innerHTML = t.state === "idle" ? "" :
-    `<b>${esc(t.name)}</b> (${esc((t.datasets||[]).join(", "))}, ${t.steps} steps): ${head}` +
+    `<b>${esc(t.name)}</b> (${esc((t.datasets||[]).join(", "))}, ${t.hours ? `${t.hours} hours` : t.passes ? `${t.passes} pass${t.passes === 1 ? "" : "es"}` : `${t.steps} steps`}): ${head}` +
     (t.progress ? "\n" + esc(t.progress) : "") +
     (t.error ? `\n<span class="error">${esc(t.error)}</span>` : "") +
     (t.state === "uploading" || t.state === "failed"
       ? `\n<span style="font-size:11px">${esc((t.out||[]).slice(-6).join("\n"))}</span>` : "");
 }
+function trEstimate() {  // measured: 2.2 s/step of 6 frames with two cameras; ~10% still frames are dropped, 5% kept for testing
+  const ds = [...document.querySelectorAll(".trChk:checked")].map(c => S.demo.datasets[c.value]).filter(Boolean);
+  const eps = ds.reduce((a, m) => a + m.episodes, 0), frames = ds.reduce((a, m) => a + m.minutes, 0) * 1800 * 0.85;
+  const two = ds.some(m => Object.keys(m.cameras || {}).some(c => c.includes("+")));
+  const q = $("trPasses").value;
+  if (q.endsWith("h")) return {eps, hours: parseFloat(q)};
+  return {eps, hours: Math.max(1, Math.round(+$("trPasses").value * frames / 6 * (two ? 2.2 : 1.6) / 3600))};
+}
 $("trStart").onclick = async () => {
+  if (S.train.recipe !== 3) return alert("The panel was updated: restart it first (stop the program, start it again).");
   const ds = [...document.querySelectorAll(".trChk:checked")].map(c => c.value);
   if (!ds.length) return alert("Tick the dataset(s) to train on");
-  const name = $("trName").value.trim(), steps = +$("trSteps").value;
-  const two = ds.some(n => Object.keys((S.demo.datasets[n]||{}).cameras||{}).some(c => c.includes("+")));
-  if (!confirm(`Train model '${name}' on ${ds.join(", ")} (${steps} steps, about ${(steps*(two?2.1:1.4)/3600).toFixed(1)} h)?
+  const name = $("trName").value.trim(), from = $("trFrom").value;
+  if ([...$("apModel").options].some(o => o.value === name)) return alert(`There is already a model called '${name}': choose a new name`);
+  if (!confirm(`Train model '${name}' on ${ds.join(", ")} (${trEstimate().eps} demos, about ${trEstimate().hours} hours)?
 
 The Autopilot is unavailable until it finishes.`)) return;
-  post("/api/train/start", {name, datasets: ds, steps});
+  post("/api/train/start", {name, datasets: ds, ...($("trPasses").value.endsWith("h") ? {hours: parseFloat($("trPasses").value)} : {passes: +$("trPasses").value}), start: from});
 };
 function dmRender() {
   const d = S.demo; if (!d) return;

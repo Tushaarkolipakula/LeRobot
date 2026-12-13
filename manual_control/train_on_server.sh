@@ -5,7 +5,11 @@
 #   bash train_on_server.sh v1                                  # all recordings + Siddharth's 50 box->tray demos
 #   bash train_on_server.sh v1 --no-siddharth                   # all your recordings only
 #   bash train_on_server.sh v1 --no-siddharth --only black_box  # only these dataset folders (comma-separated)
-#   STEPS=30000 bash train_on_server.sh v2
+#   PASSES=2 bash train_on_server.sh v2                         # shorter: go through the demos 2x instead of 4x
+#   HOURS=12 bash train_on_server.sh v2                         # fit into 12 h: all new demos + some it already knows
+#   START=fresh bash train_on_server.sh v2                      # start from the original box model (default: auto = our
+#                                                               # newest fitting model; or the name of a model)
+#   STEPS=30000 bash train_on_server.sh v2                      # a fixed number of steps
 # Cameras: every camera the selected demos were recorded with (wrist + front). Demos missing one are skipped,
 # so put two-camera demos in their own dataset folder (e.g. black_box2) and pick it with --only.
 #
@@ -20,7 +24,8 @@ REMOTE="${SO101_REMOTE:-/mnt/disk2/tushaar/so101_system}"   # SO101_HOME on the 
 PY="${SO101_PY:-/mnt/disk2/tushaar/envs/lerobot070/bin/python}"
 HERE="$(cd "$(dirname "$0")" && pwd)"
 REC="$HERE/../recordings"
-STEPS="${STEPS:-20000}"
+PASSES="${PASSES:-4}"; START="${START:-auto}"; HOURS="${HOURS:-0}"; STEPS="${STEPS:-0}"
+[[ "$PASSES" =~ ^[0-9.]+$ && "$HOURS" =~ ^[0-9.]+$ && "$START" =~ ^[A-Za-z0-9_]+$ && "$STEPS" =~ ^[0-9]+$ ]] || { echo "bad PASSES, HOURS, START or STEPS"; exit 1; }
 
 SIDDHARTH=1
 ONLY=""
@@ -92,6 +97,6 @@ done
 S
 # pipeline_<name>.log: the steps. console_<name>.log: everything printed (video encoder output, errors).
 ssh "$SERVER" "cd $REMOTE && tmux new-session -d -s so101_train_$NAME \
-  'SO101_HOME=$REMOTE $PY -u so101_train.py all --name $NAME --steps $STEPS $EXTRA 2>&1 | tee -a logs/console_$NAME.log; exec bash'"
+  'SO101_HOME=$REMOTE $PY -u so101_train.py all --name $NAME --passes $PASSES --hours $HOURS --init $START --steps $STEPS $EXTRA 2>&1 | tee -a logs/console_$NAME.log; exec bash'"
 echo "Started training '$NAME' on the server (tmux so101_train_$NAME). You can close the laptop now."
 echo "Progress: ssh $SERVER \"tail -f $REMOTE/logs/pipeline_$NAME.log\""
