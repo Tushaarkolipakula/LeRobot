@@ -338,6 +338,10 @@ def build(a, log):
 
 
 def wait_for_gpu(need_gib, log):
+    total = int(subprocess.run(["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"],
+                               capture_output=True, text=True).stdout.split()[0]) / 1024
+    if total < need_gib:  # it would wait forever
+        raise SystemExit(f"this GPU has {total:.0f} GB of memory, training needs {need_gib} GB free: use a 16 GB card or larger")
     for n in itertools.count():
         free = int(subprocess.run(["nvidia-smi", "--query-gpu=memory.free", "--format=csv,noheader,nounits"],
                                   capture_output=True, text=True).stdout.split()[0]) / 1024
@@ -389,7 +393,7 @@ def train(a, dataset, log):
            f"--policy.optimizer_lr={a.lr}", f"--policy.scheduler_decay_steps={a.steps}", f"--policy.scheduler_decay_lr={a.lr / 10}"]
     log("train: " + " ".join(cmd))
     env = {**os.environ, "HF_HOME": HF_HOME, "HF_HUB_OFFLINE": "1", "TOKENIZERS_PARALLELISM": "false",
-           "GPU_FRACTION": str(a.gpu_fraction), "SO101_AUG": "1"}  # vary pictures and sentences (capped_train.py)
+           "GPU_GIB": str(a.gpu_gib), "SO101_AUG": "1"}  # vary pictures and sentences (capped_train.py)
     logp = HOME / "logs" / f"train_{a.name}.log"
 
     def run_cmd(c):
@@ -562,7 +566,7 @@ def main():
     ap.add_argument("--save-freq", type=int, default=0, help="default: 8 checkpoints")
     ap.add_argument("--lr", type=float, default=5e-5, help="peak learning rate")
     ap.add_argument("--lora-rank", type=int, default=32)
-    ap.add_argument("--gpu-fraction", type=float, default=0.52, help="hard cap on the trainer's share of GPU memory")
+    ap.add_argument("--gpu-gib", type=float, default=12.25, help="hard cap on the trainer's GPU memory, GiB")
     ap.add_argument("--gpu-need", type=float, default=12.5, help="GiB of free GPU memory to wait for before training")
     a = ap.parse_args()
     if a.include_siddharth and not a.offsets:
@@ -603,7 +607,7 @@ def main():
         room = ("until [ $(nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits | head -n 1) -ge 9700 ]; do "
                 "echo \"$(date) waiting for 9.7 GB of free GPU memory\"; sleep 10; done; ")
         cmd = (f"cd {HOME} && while true; do {room}HF_HOME={HF_HOME} HF_HUB_OFFLINE=1 {ENV}/python -u policy_server.py "
-               "--registry registry.json --gpu-fraction 0.42 2>&1 | tee -a logs/policy_server.log; "
+               "--registry registry.json 2>&1 | tee -a logs/policy_server.log; "
                "echo \"$(date) policy server exited: restarting in 30 s (Ctrl+C to stop)\" | tee -a logs/policy_server.log; "
                "sleep 30; done")
         subprocess.run(["tmux", "new-session", "-d", "-s", "so101_policy", cmd])

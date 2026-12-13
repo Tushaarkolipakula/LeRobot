@@ -3,7 +3,8 @@
 > **Which route?** The panel's **Autopilot** (README parts C–F, [AUTOPILOT.md](AUTOPILOT.md)) is the route we use
 > and that works on the real arm: `policy_server/setup_server.sh` sets it all up. Section 1 below (SSH key) is
 > needed for it too. Sections 2–8 describe the **alternative**: LeRobot's own async-inference client/server
-> (LeRobot 0.4.4, gRPC). It is kept for reference and was not used to run a task.
+> (LeRobot 0.4.4, gRPC). It is kept for reference and was not used to run a task:
+> **skip it unless you want to experiment.**
 
 ## How it fits together
 
@@ -28,7 +29,7 @@ arm to move without doing the task.
 Create a separate key just for this server, so you can revoke it on its own:
 
 ```bash
-ssh-keygen -t ed25519 -f ~/.ssh/so101_gpu -C "so101-laptop"
+ssh-keygen -t ed25519 -f ~/.ssh/so101_gpu -C "so101-laptop"   # no passphrase: press Enter twice
 cat ~/.ssh/so101_gpu.pub        # copy this line
 ```
 
@@ -74,6 +75,7 @@ python -c "import lerobot.async_inference.policy_server, lerobot.policies.pi05; 
 
 ## 3. Hugging Face access and weights
 
+(Only for this alternative. The Autopilot route needs no Hugging Face account.)
 pi0.5 builds on Google's PaliGemma. Accept its license at
 <https://huggingface.co/google/paligemma-3b-pt-224> first, then:
 
@@ -115,7 +117,7 @@ Use `tmux` so it keeps running if SSH drops.
 ## 6. Tunnel the port (laptop/WSL, terminal B)
 
 ```bash
-ssh -N -L 8082:localhost:8082 gpu
+ssh -N -L 8082:localhost:8082 so101-gpu
 ```
 Leave it running. It prints nothing.
 
@@ -126,6 +128,7 @@ Remove the camera cover, clear the area, and keep a hand on the power switch.
 Ctrl+C stops the client and the arm goes limp, so be ready to catch it.
 
 ```bash
+uv pip install --python ~/so101_control/.venv/bin/python "lerobot[feetech,async]==0.4.4"   # once
 cd ~/so101-guide
 ~/so101_control/.venv/bin/python scripts/run_robot_client.py \
   --server_address=127.0.0.1:8082 \
@@ -148,5 +151,5 @@ cd ~/so101-guide
 
 Record about 50 demonstrations of one task on your arm, then fine-tune from `lerobot/pi05_base`
 on the server with `lerobot-train` (`--policy.type=pi05 --policy.pretrained_path=lerobot/pi05_base`).
-`lerobot-record` expects a teleoperator, normally a leader arm. Without one, recording from this
-repo's panel (keyboard/gamepad) is the planned next feature.
+`lerobot-record` expects a teleoperator, normally a leader arm. Without one, record and train with this
+repo's panel instead (README parts D and E).

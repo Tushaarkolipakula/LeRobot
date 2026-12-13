@@ -16,7 +16,7 @@ HTTP (127.0.0.1 only; the laptop reaches it through: ssh -N -L 8770:127.0.0.1:87
   POST /act  {"state": [6], "images_jpeg_b64": {"wrist": "...", "front": "..."}, "task": "..."}
                            -> {"actions": [[6] x chunk], "infer_ms"}   (old clients: "image_jpeg_b64" = wrist)
 
-  python policy_server.py --registry /path/registry.json [--model NAME] [--port 8770] [--gpu-fraction 0.42]
+  python policy_server.py --registry /path/registry.json [--model NAME] [--port 8770] [--gpu-gib 9.9]
 """
 import argparse, base64, gc, io, json, logging, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -112,15 +112,21 @@ class Server:
                 "model": self.info["loaded"]}
 
 
+def cap_gpu(gib):
+    """Hard cap on this process's GPU memory, in GiB, so it works the same on a 16, 24 or 48 GB card."""
+    total = torch.cuda.get_device_properties(0).total_memory / 2**30
+    torch.cuda.set_per_process_memory_fraction(min(0.95, gib / total))
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--registry", required=True)
     ap.add_argument("--model", help="model to load at start (default: the registry's default)")
     ap.add_argument("--port", type=int, default=8770)
-    ap.add_argument("--gpu-fraction", type=float, default=0.42, help="hard cap on this process's GPU memory share")
+    ap.add_argument("--gpu-gib", type=float, default=9.9, help="hard cap on this process's GPU memory, GiB")
     a = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s", datefmt="%H:%M:%S")
-    torch.cuda.set_per_process_memory_fraction(a.gpu_fraction)
+    cap_gpu(a.gpu_gib)
     srv_state = Server(a.registry)
     srv_state.load(a.model or srv_state.registry()["default"])
 

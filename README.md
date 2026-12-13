@@ -101,6 +101,7 @@ pictures and joint angles, and sends back the next ~1.7 s of motion. The panel o
 - An assembled **SO-101 follower arm** (Feetech STS3215 motors) with its **12 V power supply** and a **USB data cable**.
   Assembly: <https://huggingface.co/docs/lerobot/so101>
 - A small **wrist camera** on the gripper (remove its black cover!) and a **USB webcam** for the front view.
+- For parts C, E and F: a **Linux GPU server** you can SSH into (NVIDIA, 16 GB or more). Without one you can still do A, B and D.
 - Optional: an Xbox-style **gamepad**.
 
 **Software:** Windows 10/11 with **WSL 2** (native Ubuntu works too: skip A1 and A2), and Chrome or Edge.
@@ -115,6 +116,7 @@ pictures and joint angles, and sends back the next ~1.7 s of motion. The panel o
 In **PowerShell as Administrator**:
 ```powershell
 wsl --install -d Ubuntu
+wsl --update          # USB cameras need a recent WSL
 ```
 Reboot if asked, open **Ubuntu** from the Start menu, create a user. *"In Ubuntu"* below means in that terminal.
 
@@ -148,14 +150,17 @@ In Ubuntu:
 cd ~ && git clone https://github.com/Tushaarkolipakula/LeRobot.git so101-guide
 bash ~/so101-guide/scripts/setup_wsl.sh
 ```
+It asks for your Ubuntu password. When it says *Done*, **close and reopen Ubuntu**, then attach the USB devices again if needed (A2).
+
 <details>
 <summary>What the script does (or do it by hand)</summary>
 
 ```bash
+sudo apt update && sudo apt install -y build-essential git curl rsync openssh-client   # one dependency is compiled
 curl -LsSf https://astral.sh/uv/install.sh | sh && source ~/.bashrc     # uv: fast venv manager
 mkdir -p ~/so101_control && cd ~/so101_control
 uv venv .venv --python 3.10 && source .venv/bin/activate
-uv pip install "lerobot[feetech]==0.4.4"
+uv pip install --torch-backend cpu "lerobot[feetech]==0.4.4"      # no GPU needed on the laptop
 sudo usermod -aG dialout,video $USER      # serial port + cameras; then close and reopen Ubuntu
 ```
 The laptop uses **LeRobot 0.4.4**; the GPU server uses **0.7.0** (newer π0.5 code). They only talk through
@@ -178,16 +183,19 @@ memory, so every laptop driving the same arm must use the **same** file.
   ```
   Use the ID **`tushaar_so101_follower`** (the panel's default). If a LeRobot tool asks
   *"Press ENTER to use provided calibration file … or type 'c'"*: press **Enter**, never `c`.
-- **Your own arm:** calibrate it and use your own ID everywhere (`--id <your_arm_id>`):
+- **Your own arm:** choose an ID (here `my_so101`), save it once so the panel uses it, then calibrate:
   ```bash
-  lerobot-calibrate --robot.type=so101_follower --robot.port=/dev/ttyACM0 --robot.id=<your_arm_id>
+  echo 'export SO101_ARM_ID=my_so101' >> ~/.bashrc && source ~/.bashrc
+  source ~/so101_control/.venv/bin/activate
+  lerobot-calibrate --robot.type=so101_follower --robot.port=/dev/ttyACM0 --robot.id=$SO101_ARM_ID
   ```
-  Middle of the range → Enter, then every joint through its full range → Enter.
+  Hold every joint in the middle of its range → Enter, then move each one through its full range → Enter.
+  Do **not** run `install_calibration.sh`: those numbers belong to our arm.
 
 ### A5. Health check (the arm never moves)
 
 ```bash
-cd ~/so101-guide && ~/so101_control/.venv/bin/python scripts/probe_arm.py --port /dev/ttyACM0 --id tushaar_so101_follower
+cd ~/so101-guide && ~/so101_control/.venv/bin/python scripts/probe_arm.py
 ```
 Expect `calibrated: True`, six joint angles, room-temperature motors and ~12 V each.
 *Missing motor IDs 1–4?* The 12 V power is off.
@@ -207,7 +215,8 @@ Open **<http://localhost:8765>** in Windows. Ctrl+C stops it.
 cd ~/so101-guide/manual_control && ~/so101_control/.venv/bin/python control_panel.py
 ```
 It finds the cameras itself (`cameras: wrist = /dev/video0, front = /dev/video2`) and opens the tunnel to the
-GPU server if you have one (part C). Then:
+GPU server if you have one (part C). Wrist and front swapped, or another port? Say so:
+`control_panel.py --camera wrist=/dev/video2 --camera front=/dev/video0 --port /dev/ttyACM1`. Then:
 
 1. Arm resting, area clear → **Connect**. Nothing moves; the current pose is saved as **rest**.
 2. Move a joint by hand: its green **Actual** marker follows.
@@ -267,14 +276,17 @@ Only one program can use the arm's port: close the panel before `lerobot-calibra
 
 ## C. Set up the GPU server
 
-You need a Linux machine with an NVIDIA GPU (≥ 12 GB free for training, ~9 GB to run a model) that you can SSH into.
+You need a Linux machine with an NVIDIA GPU that you can SSH into: **16 GB or more** (training needs 12.5 GB free,
+running a model about 10 GB), ~16 GB of RAM and ~40 GB of free disk. We tested on an RTX 3090 Ti (24 GB).
 
 **1. SSH key from the laptop** (in Ubuntu):
 ```bash
 ssh-keygen -t ed25519 -f ~/.ssh/so101_gpu -C "so101-laptop"
-cat ~/.ssh/so101_gpu.pub     # add this line to ~/.ssh/authorized_keys on the server
+ssh-copy-id -i ~/.ssh/so101_gpu.pub <server-user>@<server-ip>      # asks for your server password once
+nano ~/.ssh/config                                                  # paste the block below, then Ctrl+O, Enter, Ctrl+X
 ```
-Then give the server the name the panel looks for, in `~/.ssh/config`:
+When `ssh-keygen` asks for a passphrase, press **Enter** twice (none): the panel connects by itself and cannot type one.
+The block gives the server the name the panel looks for:
 ```
 Host so101-gpu
     HostName <server-ip>
@@ -282,21 +294,18 @@ Host so101-gpu
     IdentityFile ~/.ssh/so101_gpu
     IdentitiesOnly yes
 ```
-Test: `ssh so101-gpu nvidia-smi`. *(Another name? Start the panel with `--tunnel-host <name>` and set `SO101_SERVER=<name>`.)*
+Test: `ssh so101-gpu nvidia-smi` (the first time, answer `yes`). *(Another name? Start the panel with `--tunnel-host <name>` and set `SO101_SERVER=<name>`.)*
 
-**2. One setup script on the server** (LeRobot 0.7.0 env, the starting π0.5 model, the policy server in tmux):
+**2. One setup script on the server** (`ssh so101-gpu` first; it installs the LeRobot 0.7.0 env, the starting π0.5 model, the policy server in tmux):
 ```bash
 git clone https://github.com/Tushaarkolipakula/LeRobot && cd LeRobot/policy_server
-SO101_HOME=/data/so101_system bash setup_server.sh
+SO101_HOME=~/so101_system bash setup_server.sh     # or any folder with 40 GB free
 ```
-On the laptop, point the panel at that folder, then open a new Ubuntu window:
-```bash
-echo 'export SO101_REMOTE=/data/so101_system' >> ~/.bashrc
-```
-(The scripts expect the server's Python env in `$SO101_REMOTE/env`, where the setup script puts it. If you moved it with
-`SO101_ENV`, also export `SO101_PY=<that env>/bin/python`.)
+At the end it prints one line starting with `echo 'export SO101_REMOTE=…`. Run that line **on the laptop** (in Ubuntu) and
+open a new Ubuntu window: it tells the panel where everything is on the server. After a server reboot, run the script again.
 
-**3. Check:** restart the panel. The Autopilot card says **● ready · model …**.
+**3. Check:** restart the panel. The Autopilot card says **● ready · model …**. That first model is Siddharth's
+box→tray one, made for **our** arm: on another arm use it only as the starting point for training, not to drive the arm.
 
 Details, GPU memory notes and the alternative LeRobot async-inference route: [docs/GPU_SERVER.md](docs/GPU_SERVER.md).
 
@@ -327,6 +336,9 @@ looking at the work area. Put the arm there and press **Save as start pose** (Re
 Keep **all** objects on the table in every demo, so the model has to read your sentence to choose. Record **every
 sentence in each layout** before you move the objects: if a layout only ever goes with one sentence, the model learns the
 layout and ignores what you type.
+
+**What we recorded for our five-object model:** 58 layouts × 5 sentences = 290 demos (55 min) with both cameras, then
+*Train* with the **12 hours** quality.
 
 <details>
 <summary>What gets saved</summary>
@@ -375,7 +387,7 @@ The panel shows the progress when you reopen it. The same thing from a terminal:
 <summary>Under the hood</summary>
 
 - **LoRA** (rank 32) on π0.5's action expert and the language model's attention: fits next to other GPU jobs
-  (hard memory cap 52%, batch 6, auto-retry at batch 4 if memory runs out). If it is killed halfway, it carries on
+  (hard memory cap 12.25 GB, batch 6, auto-retry at batch 4 if memory runs out). If it is killed halfway, it carries on
   from its last checkpoint.
 - **Starts from your newest model** that uses the same cameras and knows one of the tasks; the first time, from a π0.5
   model already fine-tuned on SO-101 box→tray demos.
@@ -439,7 +451,6 @@ manual_control/                 💻 laptop (WSL, LeRobot 0.4.4)
   control_panel.py              the panel: 50 Hz safe control loop, web server, recorder, Autopilot, trainer
   index.html                    the dashboard
   train_on_server.sh            upload demos + start training on the GPU (the panel's Train button runs it)
-  autopilot.json                Autopilot settings + calibration offsets for the box→tray model
   measure_offsets.sh, capture_samples.py, autopilot_reference.jpg   camera-based offset measurement
 policy_server/                  🖥️ GPU server (LeRobot 0.7.0)
   policy_server.py              HTTP policy server: /info /models /load /act (port 8770, multi-camera)
@@ -450,7 +461,7 @@ policy_server/                  🖥️ GPU server (LeRobot 0.7.0)
   pose_regressor.py             camera pose reader for measure_offsets.sh
   registry.example.json         list of loadable models
 scripts/                        setup_wsl.sh · install_calibration.sh · probe_arm.py · list_camera_formats.py · run_robot_client.py
-calibration/                    the lab arm's shared calibration
+calibration/                    the lab arm's shared calibration + its Autopilot offsets (install_calibration.sh installs both)
 docs/
   AUTOPILOT.md                  Autopilot, recording and training in depth (offsets, cameras, settings)
   GPU_SERVER.md                 SSH, server environment, GPU memory, async-inference alternative

@@ -2,6 +2,11 @@
 
 Every problem below actually happened during this setup, or is a common trap.
 
+## Installation
+
+**`Failed to build evdev` (or `gcc: not found`) while installing LeRobot**
+Ubuntu has no compiler yet: `sudo apt update && sudo apt install -y build-essential`, then run `setup_wsl.sh` again.
+
 ## USB / ports
 
 **`ls /dev/ttyACM*` shows nothing in Ubuntu**
@@ -91,7 +96,8 @@ the arm and click **Go limp**.
 pi0.5 weights are about 14 GB. Check with `df -h ~`. Clear old checkpoints, datasets or `~/.cache/uv`.
 
 **CUDA out of memory**
-Another job may share the GPU (`nvidia-smi`). Run the policy in bfloat16 (see GPU_SERVER.md), or wait.
+Another job may share the GPU (`nvidia-smi`): wait for it. Running a model needs about 10 GB free, training 12.5 GB,
+so use a card with 16 GB or more. (Alternative route only: run the policy in bfloat16, see GPU_SERVER.md.)
 
 **Client error `invalid choice: 'so101_follower'`**
 Use `scripts/run_robot_client.py` (it registers the SO-101 robot types) rather than LeRobot's built-in client entry point.

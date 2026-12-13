@@ -63,7 +63,7 @@ class Hardware:
         self.robot = SO101Follower(SO101FollowerConfig(port=port, id=robot_id, use_degrees=True))
         self.bus = self.robot.bus
         if not self.robot.calibration:
-            raise RuntimeError(f"No calibration file found for id '{robot_id}'. Run lerobot-calibrate first.")
+            raise RuntimeError(f"No calibration file found for id '{robot_id}'. See README A4 (calibration); for your own arm also set SO101_ARM_ID or pass --id.")
 
     def limits(self):
         lim = {}
@@ -1432,7 +1432,8 @@ def make_handler(ctl, cams, ap, rec, trainer):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--port", default="/dev/ttyACM0", help="serial port of the follower arm")
-    ap.add_argument("--id", default="tushaar_so101_follower", help="calibration id (default: the lab arm, see calibration/)")
+    ap.add_argument("--id", default=os.environ.get("SO101_ARM_ID", "tushaar_so101_follower"),
+                    help="calibration id (default: $SO101_ARM_ID, else the lab arm, see calibration/)")
     ap.add_argument("--host", default="127.0.0.1",
                     help="address to serve on. Default: this computer only. Anything else lets other "
                          "devices on your network drive the arm: only do that on a network you trust.")

@@ -32,11 +32,13 @@ What has been tested: `put the box in the pink tray` with Siddharth's model, liv
    (Other server: `--tunnel-host <ssh alias>`. Turn it off with `--no-tunnel`. Opening it by hand still works:
    `ssh -f -N -L 8770:127.0.0.1:8770 so101-gpu`.)
 
-## 1. Run the box → tray task (Siddharth's model)
+## 1. Run the box → tray task (Siddharth's model, our lab arm only)
+
+> **Another arm?** Skip to section 2. This model and its offsets belong to our arm. Yours needs its own demos.
 
 Siddharth recorded his 50 demos with **his own calibration of this same arm**, so his joint numbers are
 shifted against ours. The panel adds these **calibration offsets** before sending to the model and subtracts
-them from its answers. The lab arm's working offsets come in `manual_control/autopilot.json`:
+them from its answers. `scripts/install_calibration.sh` installs the lab arm's working offsets:
 
 | pan | lift | elbow | wrist flex | wrist roll | gripper |
 |---|---|---|---|---|---|
@@ -46,7 +48,7 @@ If the arm only hovers in place, or **first step jump** is large in a dry run, t
 Measure them again with the camera (the arm never moves; ~1 min):
 
 ```bash
-cd ~/so101_control/manual_control && bash measure_offsets.sh
+cd ~/so101-guide/manual_control && bash measure_offsets.sh
 ```
 While it records, slowly move the **limp** arm by hand for 60 s: over the box, down near it, over to the
 tray and back, higher and lower, gripper open and closed. Keep your hand **behind the wrist**, out of the camera's view.
@@ -99,7 +101,7 @@ drives the arm there slowly, at the panel's speed limit.
 3. **Save** a good demo, **Discard** a bad one. Change the object's position a little between demos.
 4. Aim for **30–50 demos per task** (each ~20–30 s). The card lists each dataset with its demos and minutes.
 
-What is saved: `~/so101_control/recordings/<dataset>/episode_NNNNNN/`, with camera JPEGs and
+What is saved: `~/so101-guide/recordings/<dataset>/episode_NNNNNN/`, with camera JPEGs and
 `episode.json`. That file holds the joint positions at 30 fps, the actions, the task sentence and a copy of the
 calibration. (A limp, hand-guided demo has no motor commands. Its action is the arm's position 2 frames later.)
 
@@ -117,14 +119,14 @@ starting model (same weights) whose config lists both cameras; otherwise the fro
 
 **Train from the terminal** (same thing, inside Ubuntu on the laptop):
 ```bash
-cd ~/so101_control/manual_control
+cd ~/so101-guide/manual_control
 bash train_on_server.sh v1                 # all your recordings + Siddharth's 50 box→tray demos
 bash train_on_server.sh v1 --no-siddharth  # only your recordings
 bash train_on_server.sh v1 --no-siddharth --only black_box   # only these dataset folders (comma-separated)
 PASSES=2 bash train_on_server.sh v2        # shorter (default: 4 passes over the demos)
 HOURS=12 bash train_on_server.sh v2        # fit into 12 h: every new demo about twice + some it already knows
 START=fresh bash train_on_server.sh v2     # start from the original box model instead of your newest one
-ssh so101-gpu "tail -f /mnt/disk2/tushaar/so101_system/logs/pipeline_v1.log"   # progress
+ssh so101-gpu "tail -f $SO101_REMOTE/logs/pipeline_v1.log"   # progress (lab: SO101_REMOTE=/mnt/disk2/tushaar/so101_system)
 ```
 On the server, `so101_train.py`:
 1. **Plans:** picks the starting model (your newest one with the same cameras and one of the tasks; the first time,
@@ -159,7 +161,7 @@ One model can know many tasks: record each task under its own sentence, then tra
 | File | Where | What |
 |---|---|---|
 | `manual_control/control_panel.py` + `index.html` | laptop | panel, Autopilot (`Autopilot` class) and recorder (`DemoRecorder`) |
-| `manual_control/autopilot.json` | laptop | task, offsets, limits (written by the card) |
+| `manual_control/autopilot.json` | laptop | task, offsets, limits (written by the card, not in the repo) |
 | `manual_control/measure_offsets.sh` + `capture_samples.py` | laptop | camera-based offset measurement (read-only) |
 | `manual_control/train_on_server.sh` | laptop | upload recordings, start training on the server |
 | `policy_server/policy_server.py` | server | HTTP policy server: `/info`, `/models`, `/load`, `/act` (port 8770) |
@@ -177,7 +179,7 @@ somewhere else than `$SO101_REMOTE/env`.
 
 | Symptom | Fix |
 |---|---|
-| Card: *policy server not reachable* | The message says why. *SSH tunnel: failed …*: check the laptop's internet and `ssh so101-gpu` working. *tunnel is open*: the policy server is not running. It is paused while a model trains; otherwise check `tmux ls` on the server for `so101_policy`. |
+| Card: *policy server not reachable* | The message says why. *SSH tunnel: failed …*: check the laptop's internet and `ssh so101-gpu` working. *tunnel is open*: the policy server is not running. It is paused while a model trains; otherwise check `tmux ls` on the server for `so101_policy`. After a server reboot, run `setup_server.sh` again (not on the lab server). |
 | Card: *still loading* | Loading takes 1–2 min after **Load** or after training. |
 | Arm hovers / moves a little in place | Wrong offsets: `measure_offsets.sh`, then dry run. Large *first step jump* = wrong offsets or wrong start pose. |
 | Stops with *model wanted an instant jump* | Start pose too far from the demos, or bad offsets. |

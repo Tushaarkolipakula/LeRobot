@@ -51,7 +51,8 @@ def install_augmentation():
 
 if __name__ == "__main__":
     import torch
-    torch.cuda.set_per_process_memory_fraction(float(os.environ.get("GPU_FRACTION", "0.5")))
+    total = torch.cuda.get_device_properties(0).total_memory / 2**30
+    torch.cuda.set_per_process_memory_fraction(min(0.95, float(os.environ.get("GPU_GIB", "12.25")) / total))
     if os.environ.get("SO101_AUG") == "1":
         install_augmentation()
     from lerobot.scripts.lerobot_train import main

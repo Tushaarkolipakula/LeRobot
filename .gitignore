@@ -16,7 +16,7 @@ id_*
 # Autopilot data (recordings live outside the repo; never commit them here)
 recordings/
 offset_samples/
-manual_control/autopilot.before*.json
+manual_control/autopilot*.json
 manual_control/control_panel.before*.py
 manual_control/index.before*.html
 manual_control/train_state.json

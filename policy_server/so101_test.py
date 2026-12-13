@@ -81,11 +81,11 @@ def describe(r):
     return f"score {r['score']:.2f} (path {r['path']} deg, grasp {r['grasp']} deg{words})"
 
 
-def score_checkpoints(checkpoints, rec_root, episodes, cameras, log, gpu_fraction=0.42):
+def score_checkpoints(checkpoints, rec_root, episodes, cameras, log, gpu_gib=9.9):
     """checkpoints: {label: pretrained_model folder} -> {label: scores}. Loads them one by one on the GPU."""
-    import gc, os, torch
+    import gc, os
     import policy_server
-    torch.cuda.set_per_process_memory_fraction(gpu_fraction)
+    policy_server.cap_gpu(gpu_gib)
     reg = HOME / "results" / f"test_registry_{os.getpid()}.json"
     reg.parent.mkdir(exist_ok=True)
     reg.write_text(json.dumps({"models": {k: {"path": str(v)} for k, v in checkpoints.items()}}))
