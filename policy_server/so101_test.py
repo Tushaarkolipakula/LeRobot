@@ -7,6 +7,12 @@ For every test demo the model is shown the demo's own pictures + joint angles an
   score  path + grasp, averaged over the tasks so each object counts the same. Lower is better.
 
   python so101_test.py --http --episodes 5_objects/episode_000152 ...      # the model the policy server has loaded
+
+Same-scene test: does the sentence decide which object it goes to? Needs demos where every sentence was recorded in each
+layout, one layout after the other. From every start picture it asks for every object, several times, and looks whose
+hand-guided path (in that layout) the prediction follows. Pure guessing scores 1 / number of sentences.
+  python so101_test.py --http --same-scene --episodes 5_objects/episode_000{260..264} 5_objects/episode_000{280..284}
+
 so101_train.py uses score_checkpoints() to pick the best checkpoint of a run.
 """
 import argparse, base64, json, time, urllib.request
@@ -76,6 +82,31 @@ def evaluate(act, rec_root, episodes, cameras, sentences=None, points=8):
     return out | {"tasks": tasks}
 
 
+def same_scene(act, rec_root, episodes, cameras, draws=5):
+    """-> {right: share of predictions that go to the named object, objects: {sentence: share}, went: {asked: {went to: n}}}"""
+    demos = [load_demo(rec_root, e) for e in episodes]
+    sentences = sorted({m["task"] for _, m, _, _ in demos})
+    k = len(sentences)
+    layouts = [demos[i:i + k] for i in range(0, len(demos), k)]
+    if k < 2 or any({m["task"] for _, m, _, _ in lay} != set(sentences) or len(lay) != k for lay in layouts):
+        raise SystemExit("give whole layouts, in recording order: every sentence once per layout")
+    went = {t: dict.fromkeys(sentences, 0) for t in sentences}
+    for lay in layouts:
+        start = [max(3, int(np.argmax(np.abs(s[:, :5] - s[0, :5]).max(1) > 2)) - 2) for _, _, _, s in lay]  # just before it moves
+        paths = {m["task"]: s[i:i + 120] for (_, m, _, s), i in zip(lay, start)}
+        for (d, _, fr, s), i in zip(lay, start):
+            files = fr[i].get("imgs") or {"wrist": fr[i]["img"]}
+            img = {c: base64.b64encode((d / files[c]).read_bytes()).decode() for c in cameras}
+            for t in sentences:
+                for _ in range(draws):  # the model starts from random noise: one answer per question is not enough
+                    p = np.asarray(act(s[i].tolist(), img, t), np.float32)[[9, 19, 29, 39, 49]]
+                    miss = {u: dist(p, q).min(1).mean() for u, q in paths.items()}
+                    went[t][min(miss, key=miss.get)] += 1
+    n = draws * len(demos)
+    objects = {t: went[t][t] / n for t in sentences}
+    return {"right": sum(objects.values()) / k, "objects": objects, "went": went, "layouts": len(layouts), "draws": draws}
+
+
 def describe(r):
     words = "" if r["words"] is None else f", right sentence {100 * r['words']:.0f}%"
     return f"score {r['score']:.2f} (path {r['path']} deg, grasp {r['grasp']} deg{words})"
@@ -83,7 +114,7 @@ def describe(r):
 
 def score_checkpoints(checkpoints, rec_root, episodes, cameras, log, gpu_gib=9.9):
     """checkpoints: {label: pretrained_model folder} -> {label: scores}. Loads them one by one on the GPU."""
-    import gc, os
+    import gc, os, torch
     import policy_server
     policy_server.cap_gpu(gpu_gib)
     reg = HOME / "results" / f"test_registry_{os.getpid()}.json"
@@ -114,13 +145,26 @@ def main():
     ap.add_argument("--cameras", nargs="*", default=["wrist", "front"])
     ap.add_argument("--http", action="store_true", help="test the model loaded on the policy server")
     ap.add_argument("--checkpoints", nargs="*", default=[], help="label=folder ... (needs ~9.5 GiB of GPU)")
+    ap.add_argument("--same-scene", action="store_true", help="test if the sentence decides the object (with --http)")
+    ap.add_argument("--draws", type=int, default=5, help="same-scene test: how often to ask each question")
     ap.add_argument("--out", help="write the scores here (json)")
     a = ap.parse_args()
+    if a.same_scene and not a.http:
+        ap.error("--same-scene needs --http: load the model on the policy server first")
     if a.http:
         def act(state, img, sentence):
             req = urllib.request.Request("http://127.0.0.1:8770/act", json.dumps(
                 {"state": state, "images_jpeg_b64": img, "task": sentence}).encode(), {"Content-Type": "application/json"})
             return json.loads(urllib.request.urlopen(req, timeout=120).read())["actions"]
+        if a.same_scene:
+            r = same_scene(act, a.recordings, a.episodes, a.cameras, a.draws)
+            print(f"goes to the named object {100 * r['right']:.0f}% of the time (guessing: {100 / len(r['objects']):.0f}%), "
+                  f"{r['layouts']} layouts, {r['draws']} tries per question")
+            for t, v in r["objects"].items():
+                print(f"  {t}: {100 * v:.0f}%")
+            if a.out:
+                Path(a.out).write_text(json.dumps(r, indent=1))
+            return
         res = {"loaded": evaluate(act, a.recordings, a.episodes, a.cameras)}
         print(describe(res["loaded"]))
     else:

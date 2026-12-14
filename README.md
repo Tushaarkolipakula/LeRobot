@@ -43,7 +43,8 @@ flowchart LR
 
 > **Tried on a real arm.** With [Siddharth's box→tray model](https://huggingface.co/SiddharthMaramreddy/pi05_so101_box_tray)
 > and camera-measured calibration offsets, our arm picked up a box and put it in the tray (after one small nudge).
-> Models trained on our own demos are still being tested on the arm. Read [What we learned](#-what-we-learned-the-hard-way) before your first run: it saves hours.
+> Our newest model, trained on our own demos, goes to the object you name **63%** of the time in tests on recordings ([results](#-our-results));
+> it has no counted runs on the arm yet. Read [What we learned](#-what-we-learned-the-hard-way) before your first run: it saves hours.
 
 ---
 
@@ -432,15 +433,54 @@ The panel shows the progress when you reopen it. The same thing from a terminal:
 | Reaches the object, knocks it away | The gripper opened too late | **grip lead** opens it 0.5 s early |
 | Box placed differently → fails | The model only knows the scenes in your demos | Record with objects in slightly different spots; set the scene like the demos |
 | Someone else's model almost works | Different calibration of the same arm | Camera-measured offsets ([docs/AUTOPILOT.md](docs/AUTOPILOT.md)), or just record your own demos |
+| Goes to the wrong object | Every layout was recorded with one sentence, so the model learned the layout, not the words | Record **every sentence in each layout** (this is the main change behind 31% → 63%) |
 | Front camera silently ignored | lerobot-train keeps the starting model's camera list | Trainer rewrites the starting config |
 | Gripper stuck, Park never finishes | Gripper overload protection tripped on an object | Park finishes anyway; power-cycle to reset the motor |
 
 ---
 
-## 🤗 Our demos
+## 📊 Our results
 
-[**so101_black_box**](https://huggingface.co/datasets/GleefulWash/so101_black_box): 70 hand-guided demos of *pick up the
-black box* (15 min, wrist camera), in LeRobot v3.0 format. Recorded with this panel.
+Five objects on the table, one sentence each. *Does the arm head for the object you name?* Tested on recordings of 2 table
+layouts that neither model trained on, 250 predictions per model. Pure guessing scores 20%.
+
+| | model_5b | model_6 |
+|---|---|---|
+| **Goes to the named object** | 31% | **63%** |
+| Same, in other words (*grab the …*) | 43% | **59%** |
+| Distance to the human path, per joint | 3.6° | **3.0°** |
+| Distance to the human grasp, per joint | 2.8° | **2.4°** |
+
+Tape 84%, juice box 78%, red box 56%, black box 50%, blue box 48%. The main change for model_6: it also learned from layouts
+recorded with **all five sentences**. (It also had more demos and varied pictures, so not all of the gain has to come from that.)
+**These are not success rates on the real arm:** those are not counted yet.
+
+Run the same test on your own model, with whole layouts it never trained on (on the server; load the model first):
+```bash
+export SO101_HOME=~/so101_system && cd $SO101_HOME
+env/bin/python so101_test.py --http --same-scene --episodes 5_objects/episode_000{260..264}
+```
+
+---
+
+## 🤗 Our demos and models
+
+Everything is public on Hugging Face.
+
+| Dataset | What |
+|---|---|
+| [**so101_5_objects**](https://huggingface.co/datasets/GleefulWash/so101_5_objects) | 290 demos, 5 objects, 5 sentences, wrist + front camera |
+| [**so101_black_box**](https://huggingface.co/datasets/GleefulWash/so101_black_box) | 70 demos of *pick up the black box*, wrist camera |
+
+| Model (π0.5) | What |
+|---|---|
+| [**pi05_so101_model_6**](https://huggingface.co/GleefulWash/pi05_so101_model_6) | **newest and best:** 5 objects, trained with mixed layouts |
+| [pi05_so101_model_5b](https://huggingface.co/GleefulWash/pi05_so101_model_5b) | 5 objects, after cleaning the demos |
+| [pi05_so101_model_5](https://huggingface.co/GleefulWash/pi05_so101_model_5) | 5 objects, first version |
+| [pi05_so101_black_box_v1](https://huggingface.co/GleefulWash/pi05_so101_black_box_v1) | one task, wrist camera only |
+
+> ⚠️ These models know **our** arm, calibration, cameras and table. On another arm, use them as a starting point for training,
+> not to drive it.
 
 ---
 
@@ -455,7 +495,7 @@ manual_control/                 💻 laptop (WSL, LeRobot 0.4.4)
 policy_server/                  🖥️ GPU server (LeRobot 0.7.0)
   policy_server.py              HTTP policy server: /info /models /load /act (port 8770, multi-camera)
   so101_train.py                recordings → LeRobot dataset → π0.5 LoRA → registry
-  so101_test.py                 scores models on demos they never trained on, picks the best checkpoint
+  so101_test.py                 scores models on demos they never trained on, picks the best checkpoint; same-scene sentence test
   capped_train.py               lerobot-train with a GPU memory cap + picture and sentence variation
   setup_server.sh               one-time setup of a new server
   pose_regressor.py             camera pose reader for measure_offsets.sh

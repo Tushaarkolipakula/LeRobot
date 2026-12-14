@@ -166,7 +166,7 @@ One model can know many tasks: record each task under its own sentence, then tra
 | `manual_control/train_on_server.sh` | laptop | upload recordings, start training on the server |
 | `policy_server/policy_server.py` | server | HTTP policy server: `/info`, `/models`, `/load`, `/act` (port 8770) |
 | `policy_server/so101_train.py` | server | plan → build dataset → train (LoRA) → test → register |
-| `policy_server/so101_test.py` | server | scores models on demos they never trained on |
+| `policy_server/so101_test.py` | server | scores models on demos they never trained on; `--same-scene` tests whether the sentence decides the object |
 | `policy_server/capped_train.py` | server | `lerobot-train` with a GPU memory cap + picture and sentence variation |
 | `policy_server/pose_regressor.py` | server | camera pose reader for offset measurement |
 | `policy_server/setup_server.sh` | server | one-time setup of a **new** server (the lab server is already set up) |
